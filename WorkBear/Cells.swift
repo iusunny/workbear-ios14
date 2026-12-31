@@ -24,6 +24,7 @@ final class MessageCell: UITableViewCell {
     private let voiceLabel = UILabel()
     private let downloadButton = UIButton(type: .custom)
     private let expiredLabel = UILabel()
+    private let coverFallbackLabel = UILabel()  // 封面没加载出来时显示文件名+大小，别纯黑
     private let systemLabel = UILabel()
 
     private var message: Message?
@@ -108,7 +109,21 @@ final class MessageCell: UITableViewCell {
         expiredLabel.numberOfLines = 0
         expiredLabel.backgroundColor = UIColor.black.withAlphaComponent(0.55)
         expiredLabel.isHidden = true
+        expiredLabel.isUserInteractionEnabled = false
         resourceContainer.addSubview(expiredLabel)
+
+        coverFallbackLabel.font = UIFont.systemFont(ofSize: 14)
+        coverFallbackLabel.textColor = UIColor.white.withAlphaComponent(0.92)
+        coverFallbackLabel.textAlignment = .center
+        coverFallbackLabel.numberOfLines = 0
+        coverFallbackLabel.lineBreakMode = .byTruncatingMiddle
+        coverFallbackLabel.isHidden = true
+        coverFallbackLabel.isUserInteractionEnabled = false
+        resourceContainer.addSubview(coverFallbackLabel)
+        // 封面/播放图标不吃点击，点击落到 resourceContainer 的手势上，点卡片就打开播放
+        mediaImageView.isUserInteractionEnabled = false
+        playIconView.isUserInteractionEnabled = false
+        fileIconView.isUserInteractionEnabled = false
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(resourceTapped))
         resourceContainer.addGestureRecognizer(tap)
@@ -130,6 +145,8 @@ final class MessageCell: UITableViewCell {
         onTapVoice = nil
         mediaImageView.image = nil
         avatarView.image = nil
+        coverFallbackLabel.isHidden = true
+        expiredLabel.isHidden = true
     }
 
     @objc private func downloadTapped() { onDownload?() }
@@ -183,16 +200,17 @@ final class MessageCell: UITableViewCell {
         }
 
         let res = message.resource
-        let showText = !message.text.isEmpty && message.text != (res?.name ?? "")
-        textLabel2.text = showText ? message.text : nil
+        let body = message.displayText
+        let showText = !body.isEmpty && body != (res?.name ?? "")
+        textLabel2.text = showText ? body : nil
         textLabel2.isHidden = !showText
 
         if let res = res, !res.url.isEmpty {
             resourceContainer.isHidden = false
             downloadButton.isHidden = false
-            expiredLabel.isHidden = !res.expired
-            resourceContainer.bringSubviewToFront(downloadButton)
-            if res.expired {
+            coverFallbackLabel.isHidden = true
+            expiredLabel.isHidden = !res.isLinkExpired
+            if res.isLinkExpired {
                 expiredLabel.text = "链接失效\n点这里刷新直链"
             }
             switch res.mediaKind {
@@ -203,8 +221,19 @@ final class MessageCell: UITableViewCell {
                 fileTitleLabel.isHidden = true
                 fileSubLabel.isHidden = true
                 voiceLabel.isHidden = true
-                resourceContainer.backgroundColor = UIColor.black.withAlphaComponent(0.08)
-                mediaImageView.wbLoad(urlString: res.url)
+                resourceContainer.backgroundColor = UIColor(white: 0.16, alpha: 1)
+                mediaImageView.wbLoad(urlString: res.thumbUrl ?? res.url) { [weak self] ok in
+                    guard let self = self, self.message?.resource?.id == res.id else { return }
+                    if !ok && res.thumbUrl != nil {
+                        self.mediaImageView.wbLoad(urlString: res.url) { [weak self] ok2 in
+                            guard let self = self,
+                                  self.message?.resource?.id == res.id else { return }
+                            self.showCoverFallback(res: res, failed: !ok2)
+                        }
+                    } else {
+                        self.showCoverFallback(res: res, failed: !ok)
+                    }
+                }
             case "video":
                 mediaImageView.isHidden = false
                 playIconView.isHidden = false
@@ -212,8 +241,12 @@ final class MessageCell: UITableViewCell {
                 fileTitleLabel.isHidden = true
                 fileSubLabel.isHidden = true
                 voiceLabel.isHidden = true
-                resourceContainer.backgroundColor = UIColor.black
-                mediaImageView.wbLoadVideoThumbnail(urlString: res.url)
+                resourceContainer.backgroundColor = UIColor(white: 0.16, alpha: 1)
+                mediaImageView.wbLoadVideoCover(thumbUrl: res.thumbUrl,
+                                                videoUrl: res.url) { [weak self] ok in
+                    guard let self = self, self.message?.resource?.id == res.id else { return }
+                    self.showCoverFallback(res: res, failed: !ok)
+                }
             case "voice":
                 mediaImageView.isHidden = true
                 playIconView.isHidden = true
@@ -235,9 +268,31 @@ final class MessageCell: UITableViewCell {
                 fileSubLabel.text = sizeText.isEmpty ? "文件" : "文件 · " + sizeText
                 resourceContainer.backgroundColor = UIColor.black.withAlphaComponent(0.05)
             }
+            resourceContainer.bringSubviewToFront(coverFallbackLabel)
+            resourceContainer.bringSubviewToFront(playIconView)
+            resourceContainer.bringSubviewToFront(expiredLabel)
+            resourceContainer.bringSubviewToFront(downloadButton)
         } else {
             resourceContainer.isHidden = true
         }
+        setNeedsLayout()
+    }
+
+    /// 封面没出来：显示文件名+大小，卡片不是一块黑，点下去照样能播
+    private func showCoverFallback(res: WBResource, failed: Bool) {
+        guard failed else {
+            coverFallbackLabel.isHidden = true
+            return
+        }
+        var text = res.name.isEmpty ? "视频" : res.name
+        let sizeText = WBFormat.size(res.size)
+        if !sizeText.isEmpty { text += "\n" + sizeText }
+        if res.mediaKind == "video" { text += "\n点这里播放" }
+        coverFallbackLabel.text = text
+        coverFallbackLabel.isHidden = false
+        resourceContainer.bringSubviewToFront(coverFallbackLabel)
+        resourceContainer.bringSubviewToFront(playIconView)
+        resourceContainer.bringSubviewToFront(downloadButton)
         setNeedsLayout()
     }
 
@@ -277,8 +332,8 @@ final class MessageCell: UITableViewCell {
         let showText: String
         if message.recalled {
             showText = "这条消息撤回了"
-        } else if !message.text.isEmpty && message.text != (res?.name ?? "") {
-            showText = message.text
+        } else if !message.displayText.isEmpty && message.displayText != (res?.name ?? "") {
+            showText = message.displayText
         } else {
             showText = ""
         }
@@ -371,6 +426,9 @@ final class MessageCell: UITableViewCell {
             fileSubLabel.frame = CGRect(x: 50, y: 28, width: m.resourceW - 92, height: 16)
             voiceLabel.frame = CGRect(x: 12, y: 0, width: m.resourceW - 54, height: m.resourceH)
             expiredLabel.frame = resourceContainer.bounds
+            coverFallbackLabel.frame = CGRect(x: 12, y: 10,
+                                              width: m.resourceW - 24,
+                                              height: m.resourceH - 20)
             downloadButton.frame = CGRect(x: m.resourceW - 36, y: m.resourceH - 36,
                                           width: 30, height: 30)
         }

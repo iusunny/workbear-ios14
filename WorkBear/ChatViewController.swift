@@ -521,6 +521,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                     NotificationCenter.default.post(name: .wbResourceUpdated, object: res)
                     for i in messages.indices where messages[i].resource?.id == res.id {
                         messages[i].resource?.url = res.url
+                        if let t = res.thumbUrl { messages[i].resource?.thumbUrl = t }
+                        if let e = res.expiresAt { messages[i].resource?.expiresAt = e }
+                        messages[i].resource?.expired = res.expired
                     }
                 }
                 continue
@@ -576,7 +579,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             default: body = "[文件] " + res.name
             }
         } else {
-            body = quoted.text
+            body = quoted.displayText
         }
         return quoted.displayName + "：" + body
     }
@@ -619,7 +622,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
 
     private func openResource(of message: Message) {
         guard let res = message.resource else { return }
-        if res.expired {
+        if res.isLinkExpired {
             let sheet = UIAlertController(
                 title: "链接失效了",
                 message: "这是旧 bearme 直链，域名已被封，打不开。点刷新直链，喊\(res.employee ?? "员工")换个新链接发回来。",
@@ -649,7 +652,11 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             let index = media.firstIndex(where: { $0.id == res.id }) ?? 0
             let viewer = MediaViewerViewController(resources: media, startIndex: index)
             viewer.modalPresentationStyle = .fullScreen
-            present(viewer, animated: true, completion: nil)
+            // 先收键盘，从最顶层控制器 present，免得点了没反应
+            view.endEditing(true)
+            var top: UIViewController = self
+            while let presented = top.presentedViewController { top = presented }
+            top.present(viewer, animated: true, completion: nil)
         default:
             let sheet = UIAlertController(title: res.name,
                                           message: WBFormat.size(res.size),
@@ -681,16 +688,16 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             guard let self = self else { return }
             self.quoteMessage = msg
             self.quoteBarLabel.text = "引用 " + msg.displayName + "：" +
-                (msg.text.isEmpty ? "[资源]" : msg.text)
+                (msg.displayText.isEmpty ? "[资源]" : msg.displayText)
             self.quoteBar.isHidden = false
             self.quoteHeightConstraint.isActive = false
             self.quoteFullHeight.isActive = true
             self.view.layoutIfNeeded()
             self.textView.becomeFirstResponder()
         })
-        if !msg.text.isEmpty {
+        if !msg.displayText.isEmpty {
             sheet.addAction(UIAlertAction(title: "复制文字", style: .default) { _ in
-                UIPasteboard.general.string = msg.text
+                UIPasteboard.general.string = msg.displayText
             })
         }
         if msg.isMine {

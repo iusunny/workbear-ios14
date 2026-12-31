@@ -139,6 +139,7 @@ final class DownloadCell: UITableViewCell {
     var onShare: (() -> Void)?
 
     private let thumbView = UIImageView()
+    private let thumbFallbackLabel = UILabel()
     private let nameLabel = UILabel()
     private let stateLabel = UILabel()
     private let progressView = UIProgressView(progressViewStyle: .default)
@@ -155,9 +156,23 @@ final class DownloadCell: UITableViewCell {
         thumbView.contentMode = .scaleAspectFill
         thumbView.layer.cornerRadius = 8
         thumbView.layer.masksToBounds = true
-        thumbView.backgroundColor = UIColor.black.withAlphaComponent(0.08)
+        thumbView.backgroundColor = UIColor(white: 0.16, alpha: 1)
         thumbView.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(thumbView)
+
+        thumbFallbackLabel.font = UIFont.systemFont(ofSize: 9)
+        thumbFallbackLabel.textColor = UIColor.white.withAlphaComponent(0.92)
+        thumbFallbackLabel.textAlignment = .center
+        thumbFallbackLabel.numberOfLines = 0
+        thumbFallbackLabel.lineBreakMode = .byTruncatingMiddle
+        thumbFallbackLabel.isHidden = true
+        thumbFallbackLabel.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(thumbFallbackLabel)
+        NSLayoutConstraint.activate([
+            thumbFallbackLabel.leadingAnchor.constraint(equalTo: thumbView.leadingAnchor, constant: 2),
+            thumbFallbackLabel.trailingAnchor.constraint(equalTo: thumbView.trailingAnchor, constant: -2),
+            thumbFallbackLabel.centerYAnchor.constraint(equalTo: thumbView.centerYAnchor)
+        ])
 
         nameLabel.font = UIFont.systemFont(ofSize: 15)
         nameLabel.numberOfLines = 1
@@ -232,6 +247,7 @@ final class DownloadCell: UITableViewCell {
         onSaveAlbum = nil
         onShare = nil
         thumbView.image = nil
+        thumbFallbackLabel.isHidden = true
     }
 
     @objc private func pauseTapped() { onPause?() }
@@ -247,14 +263,16 @@ final class DownloadCell: UITableViewCell {
             state += " · " + WBFormat.size(item.size)
         }
         stateLabel.text = state
-        stateLabel.textColor = item.state == "waiting" ? WBColor.busy : UIColor.gray
+        stateLabel.textColor = item.state == "waiting" ? WBColor.busy
+            : item.state == "failed" ? WBColor.danger : UIColor.gray
 
         progressView.progress = Float(item.progress)
         progressView.isHidden = item.state == "done"
         progressView.progressTintColor = WBColor.accent
 
         pauseButton.isHidden = !(item.state == "downloading" || item.state == "queued")
-        resumeButton.isHidden = !(item.state == "paused" || item.state == "failed")
+        resumeButton.isHidden = !(item.state == "paused" || item.state == "failed"
+                                  || item.state == "waiting")
         let isMedia = item.kind == "image" || item.kind == "video"
         albumButton.isHidden = !(item.state == "done" && isMedia)
         shareButton.isHidden = item.state != "done"
@@ -263,18 +281,37 @@ final class DownloadCell: UITableViewCell {
             shareButton.isHidden = false
         }
 
+        thumbFallbackLabel.isHidden = true
         switch item.kind {
         case "image":
             if item.state == "done", let url = DownloadManager.shared.localURL(for: item) {
                 thumbView.image = UIImage(contentsOfFile: url.path)
+                showThumbFallback(item: item, failed: thumbView.image == nil)
             } else {
-                thumbView.wbLoad(urlString: item.url)
+                thumbView.wbLoad(urlString: item.thumbUrl ?? item.url) { [weak self] ok in
+                    guard let self = self, self.nameLabel.text == item.name else { return }
+                    if !ok && item.thumbUrl != nil {
+                        self.thumbView.wbLoad(urlString: item.url) { [weak self] ok2 in
+                            self?.showThumbFallback(item: item, failed: !ok2)
+                        }
+                    } else {
+                        self.showThumbFallback(item: item, failed: !ok)
+                    }
+                }
             }
         case "video":
             if item.state == "done", let url = DownloadManager.shared.localURL(for: item) {
-                thumbView.wbLoadVideoThumbnail(urlString: url.absoluteString)
+                thumbView.wbLoadVideoCover(thumbUrl: item.thumbUrl,
+                                           videoUrl: url.absoluteString) { [weak self] ok in
+                    guard let self = self, self.nameLabel.text == item.name else { return }
+                    self.showThumbFallback(item: item, failed: !ok)
+                }
             } else {
-                thumbView.wbLoadVideoThumbnail(urlString: item.url)
+                thumbView.wbLoadVideoCover(thumbUrl: item.thumbUrl,
+                                           videoUrl: item.url) { [weak self] ok in
+                    guard let self = self, self.nameLabel.text == item.name else { return }
+                    self.showThumbFallback(item: item, failed: !ok)
+                }
             }
         case "voice":
             thumbView.image = UIImage(systemName: "mic.fill")
@@ -288,5 +325,19 @@ final class DownloadCell: UITableViewCell {
         if item.kind == "image" || item.kind == "video" {
             thumbView.contentMode = .scaleAspectFill
         }
+    }
+
+    /// 封面没出来：小图位置显示文件名+大小，别纯黑（右边本来也有名字，这里兜底）
+    private func showThumbFallback(item: DownloadItem, failed: Bool) {
+        guard failed else {
+            thumbFallbackLabel.isHidden = true
+            return
+        }
+        var text = item.name
+        let sizeText = WBFormat.size(item.size)
+        if !sizeText.isEmpty { text += "\n" + sizeText }
+        thumbFallbackLabel.text = text
+        thumbFallbackLabel.isHidden = false
+        contentView.bringSubviewToFront(thumbFallbackLabel)
     }
 }

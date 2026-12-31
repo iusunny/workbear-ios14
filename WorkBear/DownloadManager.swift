@@ -15,6 +15,15 @@ struct DownloadItem: Codable {
     var localFileName: String?  // 下完的文件名（Documents/Downloads/ 下）
     var errorText: String?
     var createdTs: Double
+    var thumbUrl: String? = nil  // 封面小图（thumb_url），下载列表优先用它
+    var expiresAt: Double? = nil // 直链过期时间（expires_at），没到就不许说过期
+
+    /// expires_at 还没到：不许判断成链接过期
+    var notYetExpired: Bool {
+        guard let v = expiresAt, v > 0 else { return false }
+        let sec = v > 10_000_000_000 ? v / 1000.0 : v
+        return Date().timeIntervalSince1970 < sec
+    }
 
     var stateText: String {
         switch state {
@@ -30,7 +39,9 @@ struct DownloadItem: Codable {
 }
 
 /// 下载队列：一次只下 1 个（排队），支持暂停（resumeData）/继续/删除。
-/// 失败或链接过期自动调 /api/resources/refresh，等 resource_update 消息回来原位换链重试。
+/// 只有服务器返回 403/404/410（且 expires_at 已过或没给）才算链接过期、
+/// 才调 /api/resources/refresh 喊员工换链；其他网络错误显示真实原因、
+/// 状态 failed，点继续就能重试，绝不误报过期。
 final class DownloadManager: NSObject {
     static let shared = DownloadManager()
 
@@ -127,8 +138,8 @@ final class DownloadManager: NSObject {
                 DispatchQueue.main.async {
                     switch result {
                     case .success(var created):
-                        created.expired = resource.expired
-                        if resource.expired {
+                        created.expired = resource.isLinkExpired
+                        if created.expired {
                             APIClient.shared.refreshResource(id: created.id) { _ in }
                             self.notice("旧链接失效，已喊员工换新，换好自动下载")
                         }
@@ -153,6 +164,8 @@ final class DownloadManager: NSObject {
                 // 失败/暂停/等换链的：更新链接重新排队
                 if let idx = self.items.firstIndex(where: { $0.id == existing.id }) {
                     if !resource.url.isEmpty { self.items[idx].url = resource.url }
+                    if let t = resource.thumbUrl { self.items[idx].thumbUrl = t }
+                    if let e = resource.expiresAt { self.items[idx].expiresAt = e }
                     self.items[idx].state = "queued"
                     self.items[idx].errorText = nil
                     self.saveAndNotify()
@@ -173,7 +186,9 @@ final class DownloadManager: NSObject {
                 progress: 0,
                 localFileName: nil,
                 errorText: nil,
-                createdTs: Date().timeIntervalSince1970)
+                createdTs: Date().timeIntervalSince1970,
+                thumbUrl: resource.thumbUrl,
+                expiresAt: resource.expiresAt)
             self.items.insert(item, at: 0)
             self.saveAndNotify()
             self.pumpQueue()
@@ -285,10 +300,10 @@ final class DownloadManager: NSObject {
         var item = items[index]
         guard let req = ImageLoader.request(for: item.url) else {
             item.state = "failed"
-            item.errorText = "链接不对"
+            item.errorText = "链接格式不对，点继续重试"
             items[index] = item
             saveAndNotify()
-            requestRefresh(item: item)
+            notice("「\(item.name)」下载失败：链接格式不对")
             pumpQueue()
             return
         }
@@ -316,8 +331,9 @@ final class DownloadManager: NSObject {
 
     // MARK: - 链接过期换新
 
+    /// 喊员工换链。只许在真过期（403/404/410 且 expires_at 已过/没给）时调。
     private func requestRefresh(item: DownloadItem) {
-        guard !item.resourceId.isEmpty else { return }
+        guard !item.resourceId.isEmpty, !item.notYetExpired else { return }
         if let idx = items.firstIndex(where: { $0.id == item.id }) {
             items[idx].state = "waiting"
             saveAndNotify()
@@ -346,6 +362,8 @@ final class DownloadManager: NSObject {
                 if !resource.url.isEmpty {
                     self.items[i].url = resource.url
                 }
+                if let t = resource.thumbUrl { self.items[i].thumbUrl = t }
+                if let e = resource.expiresAt { self.items[i].expiresAt = e }
                 if self.items[i].state == "waiting" || self.items[i].state == "failed" {
                     self.items[i].state = "queued"
                     self.items[i].errorText = nil
@@ -433,8 +451,24 @@ extension DownloadManager: URLSessionDownloadDelegate {
             }
             if code < 200 || code >= 300 {
                 try? FileManager.default.removeItem(at: tmpCopy)
-                self.finishWithFailure(itemId: itemId,
-                                       errorText: "链接过期（服务器返回 \(code)）")
+                // 只有 403/404/410 才可能是链接过期；expires_at 没到更不许说过期
+                let expiredCodes = [403, 404, 410]
+                if expiredCodes.contains(code) && !self.items[idx].notYetExpired {
+                    self.finishWithFailure(
+                        itemId: itemId,
+                        errorText: "链接过期（服务器返回 \(code)）",
+                        linkExpired: true)
+                } else if expiredCodes.contains(code) {
+                    self.finishWithFailure(
+                        itemId: itemId,
+                        errorText: "服务器返回 \(code)，链接还没到过期时间，点继续重试",
+                        linkExpired: false)
+                } else {
+                    self.finishWithFailure(
+                        itemId: itemId,
+                        errorText: "服务器返回 \(code)，点继续重试",
+                        linkExpired: false)
+                }
                 return
             }
             let safeName = self.items[idx].name
@@ -476,12 +510,16 @@ extension DownloadManager: URLSessionDownloadDelegate {
             try? data.write(to: resumeDataURL(itemId: itemId))
         }
         DispatchQueue.main.async {
-            self.finishWithFailure(itemId: itemId,
-                                   errorText: error.localizedDescription)
+            // 网络层错误（超时/断网/隧道抖动等）不是链接过期，显示真实原因
+            self.finishWithFailure(
+                itemId: itemId,
+                errorText: "\(error.localizedDescription)（错误码 \(ns.code)），点继续重试",
+                linkExpired: false)
         }
     }
 
-    private func finishWithFailure(itemId: String, errorText: String) {
+    private func finishWithFailure(itemId: String, errorText: String,
+                                   linkExpired: Bool = false) {
         if activeItemId == itemId {
             activeTask = nil
             activeItemId = nil
@@ -490,11 +528,20 @@ extension DownloadManager: URLSessionDownloadDelegate {
             pumpQueue()
             return
         }
-        // 失败先喊员工换链（直链过期是最常见原因），等 resource_update 回来自动重试
         items[idx].errorText = errorText
         let item = items[idx]
-        saveAndNotify()
-        requestRefresh(item: item)
+        if linkExpired && !item.notYetExpired {
+            // 真过期才喊员工换链，等 resource_update 回来自动重试；
+            // 旧 resumeData 对新链接没用，删掉免得续传串文件
+            try? FileManager.default.removeItem(at: resumeDataURL(itemId: itemId))
+            saveAndNotify()
+            requestRefresh(item: item)
+        } else {
+            // 其他失败：状态 failed，显示真实原因，点继续重试，不喊换链、不报过期
+            items[idx].state = "failed"
+            saveAndNotify()
+            notice("「\(item.name)」下载失败：\(errorText)")
+        }
         pumpQueue()
     }
 

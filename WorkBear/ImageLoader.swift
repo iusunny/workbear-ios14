@@ -57,7 +57,8 @@ final class ImageLoader {
         }.resume()
     }
 
-    /// 视频封面：抽第 1 秒的帧
+    /// 视频封面抽帧（没 thumb_url 时才用）：抽 2 秒处，容差放宽到正负无穷，
+    /// 隧道直链抽帧经常因为容差太严抽不到、封面一片黑；2 秒抽不到再试别的时间点。
     func loadVideoThumbnail(urlString: String, completion: @escaping (UIImage?) -> Void) {
         let key = "thumb:" + urlString
         if let cached = cache.object(forKey: key as NSString) {
@@ -69,19 +70,48 @@ final class ImageLoader {
             return
         }
         DispatchQueue.global(qos: .userInitiated).async {
-            let asset = AVURLAsset(url: url)
+            var options: [String: Any]? = nil
+            if let base = URL(string: APIClient.shared.baseURLString),
+               url.host == base.host,
+               let t = APIClient.shared.token, !t.isEmpty {
+                options = ["AVURLAssetHTTPHeaderFieldsKey": ["X-Token": t]]
+            }
+            let asset = AVURLAsset(url: url, options: options)
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true
             gen.maximumSize = CGSize(width: 640, height: 640)
+            gen.requestedTimeToleranceBefore = .positiveInfinity
+            gen.requestedTimeToleranceAfter = .positiveInfinity
             var image: UIImage? = nil
-            if let cg = try? gen.copyCGImage(at: CMTime(seconds: 1, preferredTimescale: 600),
-                                             actualTime: nil) {
-                image = UIImage(cgImage: cg)
+            for sec in [2.0, 1.0, 0.5, 5.0, 0.0] {
+                if let cg = try? gen.copyCGImage(
+                    at: CMTime(seconds: sec, preferredTimescale: 600),
+                    actualTime: nil) {
+                    image = UIImage(cgImage: cg)
+                    break
+                }
             }
             if let image = image {
                 self.cache.setObject(image, forKey: key as NSString)
             }
             DispatchQueue.main.async { completion(image) }
+        }
+    }
+
+    /// 视频封面：优先服务器 thumb_url 小图（快、不吃隧道流量），
+    /// 没有或加载失败才去视频里抽帧。
+    func loadVideoCover(thumbUrl: String?, videoUrl: String,
+                        completion: @escaping (UIImage?) -> Void) {
+        if let t = thumbUrl, !t.isEmpty {
+            loadImage(urlString: t) { img in
+                if let img = img {
+                    completion(img)
+                } else {
+                    self.loadVideoThumbnail(urlString: videoUrl, completion: completion)
+                }
+            }
+        } else {
+            loadVideoThumbnail(urlString: videoUrl, completion: completion)
         }
     }
 }
@@ -115,16 +145,23 @@ extension UIImageView {
 
     func wbLoadVideoThumbnail(urlString: String?,
                               completion: ((Bool) -> Void)? = nil) {
+        wbLoadVideoCover(thumbUrl: nil, videoUrl: urlString, completion: completion)
+    }
+
+    /// 视频封面：thumb_url 优先，没有/失败再抽帧。失败时 completion(false)，
+    /// 调用方负责显示文件名+大小，别留纯黑。
+    func wbLoadVideoCover(thumbUrl: String?, videoUrl: String?,
+                          completion: ((Bool) -> Void)? = nil) {
         image = nil
-        backgroundColor = UIColor.black.withAlphaComponent(0.85)
-        guard let urlString = urlString, !urlString.isEmpty else {
+        backgroundColor = UIColor(white: 0.16, alpha: 1)
+        guard let videoUrl = videoUrl, !videoUrl.isEmpty else {
             wbLoadToken = nil
             completion?(false)
             return
         }
-        let token = "thumb:" + urlString
+        let token = "cover:" + (thumbUrl ?? "") + "|" + videoUrl
         wbLoadToken = token
-        ImageLoader.shared.loadVideoThumbnail(urlString: urlString) { [weak self] img in
+        ImageLoader.shared.loadVideoCover(thumbUrl: thumbUrl, videoUrl: videoUrl) { [weak self] img in
             guard let self = self, self.wbLoadToken == token else { return }
             if let img = img { self.image = img }
             completion?(img != nil)

@@ -2,10 +2,12 @@ import UIKit
 import AVFoundation
 import AVKit
 
-/// 全屏看图/视频：左右滑上下页，图片可双指放大，视频点播放走 AVPlayer 全屏。
+/// 全屏看图/视频：左右滑上下页，图片可双指放大。
+/// 视频页打开就自动内嵌播放（AVPlayerViewController 做子控制器嵌在页面里，
+/// 带系统播放控件），不再靠 present 一个新页面——以前 present 层级/强引用
+/// 出问题时点播放没反应、黑屏。现在播放器和控制器都强引用在本页，
+/// 播放失败把真实错误原因写在界面上，点一下重试。
 /// 每页右下角有下载按钮。
-/// 注意：每页的视图都存强引用直接排版，不靠 viewWithTag 找——
-/// 以前靠 tag 找图片框，而图片加载会动 tag，框找不到就没尺寸，点开黑屏。
 final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
 
     private struct Page {
@@ -13,6 +15,8 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         var zoomScroll: UIScrollView? = nil
         var imageView: UIImageView? = nil
         var thumbView: UIImageView? = nil
+        var fallbackLabel: UILabel? = nil
+        var playButton: UIButton? = nil
         var spinner: UIActivityIndicatorView? = nil
         var errorButton: UIButton? = nil
     }
@@ -26,6 +30,13 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     private let downloadButton = UIButton(type: .custom)
     private var pages: [Page] = []
     private var lastLayoutSize: CGSize = .zero
+
+    // 当前正在播的视频：强引用钉住，别被释放（释放了就是点了没反应/黑屏）
+    private var activePlayer: AVPlayer? = nil
+    private var activePlayerVC: AVPlayerViewController? = nil
+    private var activeVideoIndex: Int? = nil
+    private var statusObservation: NSKeyValueObservation? = nil
+    private var rateObservation: NSKeyValueObservation? = nil
 
     init(resources: [WBResource], startIndex: Int) {
         self.resources = resources
@@ -105,6 +116,20 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(downloadNotice(_:)),
             name: .wbDownloadNotice, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(playerItemFailed(_:)),
+            name: .AVPlayerItemFailedToPlayToEndTime, object: nil)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // 视频卡点开直接播，不用再点一下
+        startPlaybackIfVideo(index: currentIndex)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        stopPlayback()
     }
 
     override func viewDidLayoutSubviews() {
@@ -115,7 +140,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     private func buildPages() {
         for (i, res) in resources.enumerated() {
             let container = UIView()
-            container.backgroundColor = .black
+            container.backgroundColor = UIColor(white: 0.08, alpha: 1)
             var page = Page(container: container)
 
             let spinner = UIActivityIndicatorView(style: .large)
@@ -124,13 +149,16 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
             page.spinner = spinner
 
             let errorButton = UIButton(type: .system)
-            errorButton.setTitle(res.expired
+            errorButton.setTitle(res.isLinkExpired
                 ? "链接失效了\n点右下角下载，喊员工刷新直链"
-                : "图片没加载出来\n点这里重试", for: .normal)
+                : "没加载出来\n点这里重试", for: .normal)
             errorButton.titleLabel?.numberOfLines = 0
             errorButton.titleLabel?.textAlignment = .center
             errorButton.titleLabel?.font = UIFont.systemFont(ofSize: 16)
             errorButton.setTitleColor(.white, for: .normal)
+            errorButton.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+            errorButton.layer.cornerRadius = 10
+            errorButton.contentEdgeInsets = UIEdgeInsets(top: 14, left: 18, bottom: 14, right: 18)
             errorButton.tag = i
             errorButton.isHidden = true
             errorButton.addTarget(self, action: #selector(retryTapped(_:)), for: .touchUpInside)
@@ -139,9 +167,29 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
             if res.mediaKind == "video" {
                 let thumb = UIImageView()
                 thumb.contentMode = .scaleAspectFit
-                thumb.backgroundColor = .black
+                thumb.backgroundColor = UIColor(white: 0.12, alpha: 1)
+                thumb.isUserInteractionEnabled = false
                 container.addSubview(thumb)
                 page.thumbView = thumb
+
+                // 封面没出来时显示文件名+大小，别纯黑
+                let fallback = UILabel()
+                fallback.font = UIFont.systemFont(ofSize: 16)
+                fallback.textColor = UIColor.white.withAlphaComponent(0.92)
+                fallback.textAlignment = .center
+                fallback.numberOfLines = 0
+                fallback.lineBreakMode = .byTruncatingMiddle
+                fallback.isHidden = true
+                fallback.isUserInteractionEnabled = false
+                container.addSubview(fallback)
+                page.fallbackLabel = fallback
+                fallback.translatesAutoresizingMaskIntoConstraints = false
+                NSLayoutConstraint.activate([
+                    fallback.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+                    fallback.centerYAnchor.constraint(equalTo: container.centerYAnchor, constant: -70),
+                    fallback.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 24),
+                    fallback.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -24)
+                ])
 
                 let play = UIButton(type: .system)
                 play.setImage(UIImage(systemName: "play.circle.fill"), for: .normal)
@@ -149,18 +197,15 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
                 play.tag = i
                 play.addTarget(self, action: #selector(playTapped(_:)), for: .touchUpInside)
                 container.addSubview(play)
+                page.playButton = play
                 play.translatesAutoresizingMaskIntoConstraints = false
                 NSLayoutConstraint.activate([
                     play.centerXAnchor.constraint(equalTo: container.centerXAnchor),
                     play.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-                    play.widthAnchor.constraint(equalToConstant: 76),
-                    play.heightAnchor.constraint(equalToConstant: 76)
+                    play.widthAnchor.constraint(equalToConstant: 84),
+                    play.heightAnchor.constraint(equalToConstant: 84)
                 ])
-                if let imgView = play.imageView {
-                    imgView.contentMode = .scaleAspectFit
-                    imgView.frame = play.bounds
-                    imgView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                }
+                play.imageView?.contentMode = .scaleAspectFit
             } else {
                 let zoomScroll = UIScrollView()
                 zoomScroll.delegate = self
@@ -191,7 +236,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
             errorButton.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
                 spinner.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-                spinner.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                spinner.centerYAnchor.constraint(equalTo: container.centerYAnchor, constant: 64),
                 errorButton.centerXAnchor.constraint(equalTo: container.centerXAnchor),
                 errorButton.centerYAnchor.constraint(equalTo: container.centerYAnchor),
                 errorButton.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 24),
@@ -209,22 +254,179 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         let page = pages[i]
         let res = resources[i]
         page.errorButton?.isHidden = true
-        page.spinner?.startAnimating()
         if res.mediaKind == "video" {
-            page.thumbView?.wbLoadVideoThumbnail(urlString: res.url) { [weak self] ok in
+            page.spinner?.startAnimating()
+            page.thumbView?.wbLoadVideoCover(thumbUrl: res.thumbUrl,
+                                             videoUrl: res.url) { [weak self] ok in
                 guard let self = self, i < self.pages.count else { return }
-                self.pages[i].spinner?.stopAnimating()
-                // 视频封面抽不出来不算失败，播放按钮还在，照样能点播
-                _ = ok
+                // 正在播就不动转圈，播放状态自己管
+                if self.activeVideoIndex != i {
+                    self.pages[i].spinner?.stopAnimating()
+                }
+                if ok {
+                    self.pages[i].fallbackLabel?.isHidden = true
+                } else {
+                    var text = res.name.isEmpty ? "视频" : res.name
+                    let sizeText = WBFormat.size(res.size)
+                    if !sizeText.isEmpty { text += "\n" + sizeText }
+                    self.pages[i].fallbackLabel?.text = text
+                    self.pages[i].fallbackLabel?.isHidden = false
+                }
             }
         } else {
+            page.spinner?.startAnimating()
             page.imageView?.wbLoad(urlString: res.url) { [weak self] ok in
                 guard let self = self, i < self.pages.count else { return }
                 self.pages[i].spinner?.stopAnimating()
                 self.pages[i].errorButton?.isHidden = ok
+                if !ok {
+                    self.pages[i].errorButton?.setTitle(
+                        "图片没加载出来\n\(res.name)\n点这里重试", for: .normal)
+                }
             }
         }
     }
+
+    // MARK: - 视频内嵌播放
+
+    private func startPlaybackIfVideo(index: Int) {
+        guard index >= 0, index < resources.count,
+              resources[index].mediaKind == "video" else {
+            stopPlayback()
+            return
+        }
+        if activeVideoIndex == index, activePlayer != nil {
+            activePlayer?.play()
+            return
+        }
+        startPlayback(index: index)
+    }
+
+    private func startPlayback(index: Int) {
+        guard index >= 0, index < resources.count, index < pages.count else { return }
+        let res = resources[index]
+        stopPlayback()
+        pages[index].errorButton?.isHidden = true
+        pages[index].playButton?.isHidden = true
+        pages[index].spinner?.startAnimating()
+
+        guard let url = URL(string: res.url), !res.url.isEmpty else {
+            showPlaybackError(index: index, message: "视频链接是空的或格式不对")
+            return
+        }
+        // 静音开关拨着也要有声音
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback, options: [])
+        try? session.setActive(true)
+
+        var options: [String: Any]? = nil
+        if let base = URL(string: APIClient.shared.baseURLString),
+           url.host == base.host,
+           let t = APIClient.shared.token, !t.isEmpty {
+            options = ["AVURLAssetHTTPHeaderFieldsKey": ["X-Token": t]]
+        }
+        let asset = AVURLAsset(url: url, options: options)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 5
+        let player = AVPlayer(playerItem: item)
+        player.automaticallyWaitsToMinimizeStalling = true
+
+        let playerVC = AVPlayerViewController()
+        playerVC.player = player
+        playerVC.showsPlaybackControls = true
+        playerVC.view.backgroundColor = .black
+        // 嵌进这一页（子控制器），不 present 新页面，层级不会出问题
+        addChild(playerVC)
+        let container = pages[index].container
+        playerVC.view.frame = container.bounds
+        playerVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.insertSubview(playerVC.view, at: 0)
+        playerVC.didMove(toParent: self)
+
+        activePlayer = player
+        activePlayerVC = playerVC
+        activeVideoIndex = index
+
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            DispatchQueue.main.async {
+                guard let self = self, self.activeVideoIndex == index else { return }
+                switch item.status {
+                case .readyToPlay:
+                    self.pages[index].spinner?.stopAnimating()
+                    self.pages[index].fallbackLabel?.isHidden = true
+                    self.pages[index].errorButton?.isHidden = true
+                    self.activePlayer?.play()
+                case .failed:
+                    let msg = item.error?.localizedDescription
+                        ?? self.activePlayer?.error?.localizedDescription
+                        ?? "未知错误"
+                    self.showPlaybackError(index: index, message: msg)
+                default:
+                    break
+                }
+            }
+        }
+        player.play()
+    }
+
+    private func stopPlayback() {
+        statusObservation?.invalidate()
+        statusObservation = nil
+        rateObservation?.invalidate()
+        rateObservation = nil
+        if let idx = activeVideoIndex, idx < pages.count {
+            pages[idx].spinner?.stopAnimating()
+            if pages[idx].errorButton?.isHidden == true {
+                pages[idx].playButton?.isHidden = false
+            }
+        }
+        activePlayer?.pause()
+        activePlayerVC?.willMove(toParent: nil)
+        activePlayerVC?.view.removeFromSuperview()
+        activePlayerVC?.removeFromParent()
+        activePlayerVC = nil
+        activePlayer = nil
+        activeVideoIndex = nil
+    }
+
+    /// 播放失败：界面上写清真实原因 + 点重试，别静默黑屏
+    private func showPlaybackError(index: Int, message: String) {
+        guard index < pages.count else { return }
+        let res = resources[index]
+        pages[index].spinner?.stopAnimating()
+        pages[index].playButton?.isHidden = true
+        var text = "播放失败：\(message)"
+        if res.isLinkExpired {
+            text += "\n链接失效了，点右下角下载喊员工刷新直链"
+        }
+        text += "\n点这里重试"
+        pages[index].errorButton?.setTitle(text, for: .normal)
+        pages[index].errorButton?.isHidden = false
+        if let btn = pages[index].errorButton {
+            pages[index].container.bringSubviewToFront(btn)
+        }
+        // 失败的播放器拆掉，重试点下去重新建
+        statusObservation?.invalidate()
+        statusObservation = nil
+        activePlayer?.pause()
+        activePlayerVC?.willMove(toParent: nil)
+        activePlayerVC?.view.removeFromSuperview()
+        activePlayerVC?.removeFromParent()
+        activePlayerVC = nil
+        activePlayer = nil
+        activeVideoIndex = nil
+    }
+
+    @objc private func playerItemFailed(_ note: Notification) {
+        guard let idx = activeVideoIndex,
+              let item = note.object as? AVPlayerItem,
+              item === activePlayer?.currentItem else { return }
+        let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+        showPlaybackError(index: idx,
+                          message: err?.localizedDescription ?? "播放中断了")
+    }
+
+    // MARK: - 排版/翻页
 
     private func layoutPages() {
         let w = scrollView.bounds.width
@@ -235,6 +437,9 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         for (i, page) in pages.enumerated() {
             page.container.frame = CGRect(x: w * CGFloat(i), y: 0, width: w, height: h)
             page.thumbView?.frame = page.container.bounds
+            if i == activeVideoIndex {
+                activePlayerVC?.view.frame = page.container.bounds
+            }
             if let zoomScroll = page.zoomScroll, let imageView = page.imageView {
                 zoomScroll.frame = page.container.bounds
                 if zoomScroll.zoomScale == 1 {
@@ -244,8 +449,6 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
                 }
             }
         }
-        // 只在首次排版/尺寸变化（旋转）时钉到当前页；
-        // 每次 layout 都重置 offset 会跟左右滑打架、翻页回弹。
         if sizeChanged {
             lastLayoutSize = scrollView.bounds.size
             scrollView.contentOffset = CGPoint(x: w * CGFloat(currentIndex), y: 0)
@@ -261,7 +464,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         pageLabel.isHidden = resources.count <= 1
         if currentIndex < resources.count {
             let r = resources[currentIndex]
-            nameLabel.text = r.expired ? "链接失效，点下载喊员工刷新直链 · " + r.name : r.name
+            nameLabel.text = r.isLinkExpired ? "链接失效，点下载喊员工刷新直链 · " + r.name : r.name
         }
     }
 
@@ -284,12 +487,14 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         guard scrollView == self.scrollView else { return }
         syncCurrentIndex()
         updateLabels()
+        startPlaybackIfVideo(index: currentIndex)
     }
 
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
         guard scrollView == self.scrollView else { return }
         syncCurrentIndex()
         updateLabels()
+        startPlaybackIfVideo(index: currentIndex)
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -307,18 +512,18 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     }
 
     @objc private func retryTapped(_ sender: UIButton) {
-        loadPage(sender.tag)
+        let i = sender.tag
+        guard i < resources.count else { return }
+        if resources[i].mediaKind == "video" {
+            loadPage(i)
+            startPlayback(index: i)
+        } else {
+            loadPage(i)
+        }
     }
 
     @objc private func playTapped(_ sender: UIButton) {
-        guard sender.tag < resources.count,
-              let url = URL(string: resources[sender.tag].url) else { return }
-        let player = AVPlayer(url: url)
-        let playerVC = AVPlayerViewController()
-        playerVC.player = player
-        present(playerVC, animated: true) {
-            player.play()
-        }
+        startPlayback(index: sender.tag)
     }
 
     @objc private func downloadTapped() {
@@ -333,6 +538,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     }
 
     @objc private func closeTapped() {
+        stopPlayback()
         dismiss(animated: true, completion: nil)
     }
 }

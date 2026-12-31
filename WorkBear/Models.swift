@@ -97,7 +97,22 @@ struct WBResource: Decodable {
     var size: Int64 = 0
     var mime: String? = nil
     var expired: Bool = false   // 旧 bearme 直链已失效，点刷新喊员工换新
+    var thumbUrl: String? = nil  // 服务器给的封面小图（thumb_url），优先用它，别抽帧
+    var expiresAt: Double? = nil // 直链过期时间（expires_at，秒或毫秒都认）
     var isLegacy: Bool { id.hasPrefix("legacy-") }
+
+    /// expires_at 归一成秒。服务器没给就 nil。
+    var expiresAtSeconds: Double? {
+        guard let v = expiresAt, v > 0 else { return nil }
+        return v > 10_000_000_000 ? v / 1000.0 : v
+    }
+    /// 还没到过期时间：这时候不许说链接过期
+    var notYetExpired: Bool {
+        guard let e = expiresAtSeconds else { return false }
+        return Date().timeIntervalSince1970 < e
+    }
+    /// 真过期：服务器标了失效，且 expires_at 没拦着（没给时间或时间已过）
+    var isLinkExpired: Bool { expired && !notYetExpired }
 
     init() {}
 
@@ -111,6 +126,19 @@ struct WBResource: Decodable {
         size = Int64(flexDouble(c, "size") ?? 0)
         mime = flexString(c, "mime")
         expired = flexBool(c, "expired") ?? false
+        thumbUrl = flexString(c, "thumb_url")
+        expiresAt = flexDouble(c, "expires_at")
+        if expiresAt == nil, let s = flexString(c, "expires_at"), !s.isEmpty {
+            // expires_at 也可能是 ISO 时间字符串
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let d = f.date(from: s) {
+                expiresAt = d.timeIntervalSince1970
+            } else {
+                f.formatOptions = [.withInternetDateTime]
+                expiresAt = f.date(from: s)?.timeIntervalSince1970
+            }
+        }
     }
 
     /// 归一化类型：优先 kind，其次 mime，最后看扩展名
@@ -179,6 +207,39 @@ struct Message: Decodable {
     var displayName: String {
         if isMine { return "我" }
         return display.isEmpty ? sender : display
+    }
+
+    /// App 里显示的正文。有资源卡片时，把员工正文里的【视频】名字行
+    /// 和资源 URL 行去掉，免得卡片上面还挂一长串链接（服务器正文不动，
+    /// 员工那边看到的还是原文）。剩下的真话照常显示。
+    var displayText: String {
+        guard let res = resource else { return text }
+        let markers = ["【视频】", "【图片】", "【大图】", "【文件】", "【语音】"]
+        var kept: [String] = []
+        for rawLine in text.components(separatedBy: "\n") {
+            var line = rawLine.trimmingCharacters(in: .whitespaces)
+            if markers.contains(where: { line.hasPrefix($0) }) { continue }
+            // 资源 URL 行：整行就是链接，或链接占了这一行的大头
+            if !res.url.isEmpty && line.contains(res.url) {
+                line = line.replacingOccurrences(of: res.url, with: "")
+                    .trimmingCharacters(in: .whitespaces)
+                if line.isEmpty { continue }
+            }
+            if let t = res.thumbUrl, !t.isEmpty, line == t { continue }
+            // 只剩一个裸链接的行（员工贴的直链，跟卡片是同一个）也去掉
+            if (line.hasPrefix("http://") || line.hasPrefix("https://"))
+                && !line.contains(" ") {
+                continue
+            }
+            kept.append(rawLine)
+        }
+        var out = kept.joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while out.contains("\n\n\n") {
+            out = out.replacingOccurrences(of: "\n\n\n", with: "\n\n")
+        }
+        if out == res.name { return "" }
+        return out
     }
 }
 

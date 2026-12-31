@@ -91,7 +91,7 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
         } else {
             channelName = msg.channel
         }
-        var body = msg.text
+        var body = msg.displayText
         if body.isEmpty, let res = msg.resource {
             body = "[\(res.mediaKind)] " + res.name
         }
