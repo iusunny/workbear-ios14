@@ -498,15 +498,18 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                 }
                 continue
             }
-            if let idx = messages.firstIndex(where: { $0.id == msg.id && !msg.id.isEmpty }) {
-                messages[idx] = msg   // 撤回等状态更新原位替换
-            } else {
-                messages.append(msg)
-                added += 1
+            // 历史【大图】/直链拆成图片视频卡片（一条多图拆多条）
+            for piece in msg.expandedLegacy() {
+                if let idx = messages.firstIndex(where: { $0.id == piece.id && !piece.id.isEmpty }) {
+                    messages[idx] = piece   // 撤回等状态更新原位替换
+                } else {
+                    messages.append(piece)
+                    added += 1
+                }
             }
         }
         messages.sort {
-            if $0.ts != $1.ts { return $0.ts < $1.ts }
+            if $0.sortKey != $1.sortKey { return $0.sortKey < $1.sortKey }
             return (Int64($0.id) ?? 0) < (Int64($1.id) ?? 0)
         }
         return added
@@ -578,6 +581,28 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
 
     private func openResource(of message: Message) {
         guard let res = message.resource else { return }
+        if res.expired {
+            let sheet = UIAlertController(
+                title: "链接失效了",
+                message: "这是旧 bearme 直链，域名已被封，打不开。点刷新直链，喊\(res.employee ?? "员工")换个新链接发回来。",
+                preferredStyle: .actionSheet)
+            sheet.addAction(UIAlertAction(title: "刷新直链（喊员工换新）", style: .default) { _ in
+                DownloadManager.shared.refreshLegacy(resource: res)
+            })
+            sheet.addAction(UIAlertAction(title: "加入下载列表试试", style: .default) { _ in
+                DownloadManager.shared.enqueue(resource: res)
+            })
+            sheet.addAction(UIAlertAction(title: "复制旧链接", style: .default) { _ in
+                UIPasteboard.general.string = res.url
+            })
+            sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+            if let pop = sheet.popoverPresentationController {
+                pop.sourceView = view
+                pop.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+            }
+            present(sheet, animated: true, completion: nil)
+            return
+        }
         switch res.mediaKind {
         case "image", "video":
             // 把当前聊天里所有图片/视频串起来，左右滑上下页
@@ -789,7 +814,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                                 self.wbAlert("建资源失败", e.message)
                             case .success(let resource):
                                 APIClient.shared.sendMessage(
-                                    channel: self.channel, text: "", kind: kind,
+                                    channel: self.channel, text: name, kind: kind,
                                     resourceId: resource.id,
                                     quoteId: self.quoteMessage?.id,
                                     createTask: self.isDM && self.createTaskOn) { [weak self] sendResult in

@@ -250,8 +250,8 @@ final class APIClient {
                      createTask: Bool = false,
                      completion: @escaping (Result<Void, APIError>) -> Void) {
         var body: [String: Any] = ["channel": channel, "text": text, "kind": kind]
-        if let rid = resourceId { body["resource_id"] = rid }
-        if let qid = quoteId { body["quote_id"] = qid }
+        if let rid = resourceId { body["resource_id"] = Int(rid) ?? rid }
+        if let qid = quoteId { body["quote_id"] = Int(qid) ?? qid }
         if createTask { body["create_task"] = true }
         raw(path: "/api/messages", method: "POST", body: body) { result in
             switch result {
@@ -262,7 +262,7 @@ final class APIClient {
     }
 
     func recallMessage(id: String, completion: @escaping (Result<Void, APIError>) -> Void) {
-        raw(path: "/api/messages/recall", method: "POST", body: ["id": id]) { result in
+        raw(path: "/api/messages/recall", method: "POST", body: ["id": Int(id) ?? id]) { result in
             switch result {
             case .failure(let e): completion(.failure(e))
             case .success: completion(.success(()))
@@ -308,7 +308,7 @@ final class APIClient {
     func updateBoardTask(id: String, status: String,
                          completion: @escaping (Result<Void, APIError>) -> Void) {
         raw(path: "/api/board/update", method: "POST",
-            body: ["id": id, "status": status]) { result in
+            body: ["id": Int(id) ?? id, "status": status]) { result in
             switch result {
             case .failure(let e): completion(.failure(e))
             case .success: completion(.success(()))
@@ -358,9 +358,11 @@ final class APIClient {
     // MARK: - 资源 / 上传 / 导出
 
     func createResource(name: String, kind: String, url: String, size: Int64, mime: String,
+                        employee: String? = nil,
                         completion: @escaping (Result<WBResource, APIError>) -> Void) {
-        let body: [String: Any] = ["name": name, "kind": kind, "url": url,
+        var body: [String: Any] = ["name": name, "kind": kind, "url": url,
                                    "size": size, "mime": mime]
+        if let employee = employee, !employee.isEmpty { body["employee"] = employee }
         raw(path: "/api/resources", method: "POST", body: body) { result in
             switch result {
             case .failure(let e): completion(.failure(e))
@@ -387,7 +389,7 @@ final class APIClient {
 
     /// 直链过期时喊员工换新链接。服务器之后会发 kind=resource_update 的消息回来。
     func refreshResource(id: String, completion: @escaping (Result<Void, APIError>) -> Void) {
-        raw(path: "/api/resources/refresh", method: "POST", body: ["id": id]) { result in
+        raw(path: "/api/resources/refresh", method: "POST", body: ["id": Int(id) ?? id]) { result in
             switch result {
             case .failure(let e): completion(.failure(e))
             case .success: completion(.success(()))

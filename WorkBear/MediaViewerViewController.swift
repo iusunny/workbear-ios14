@@ -177,7 +177,8 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         pageLabel.text = resources.count > 1
             ? "\(currentIndex + 1) / \(resources.count)" : ""
         if currentIndex < resources.count {
-            nameLabel.text = resources[currentIndex].name
+            let r = resources[currentIndex]
+            nameLabel.text = r.expired ? "链接失效，点下载喊员工刷新直链 · " + r.name : r.name
         }
     }
 

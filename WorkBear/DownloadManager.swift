@@ -89,8 +89,57 @@ final class DownloadManager: NSObject {
 
     // MARK: - 对外接口
 
+    /// 历史旧链接：先在服务器登记成正式资源，失效的再喊员工换新链接。
+    func refreshLegacy(resource: WBResource) {
+        APIClient.shared.createResource(
+            name: resource.name, kind: resource.mediaKind, url: resource.url,
+            size: resource.size, mime: resource.mime ?? "", employee: resource.employee) { result in
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let created):
+                    APIClient.shared.refreshResource(id: created.id) { r in
+                        DispatchQueue.main.async {
+                            switch r {
+                            case .success:
+                                self.notice("已喊员工刷新直链，换好新链接会自动进下载列表")
+                                var res = created
+                                res.expired = true
+                                self.enqueue(resource: res)
+                            case .failure(let e):
+                                self.notice("刷新直链失败：" + e.message)
+                            }
+                        }
+                    }
+                case .failure(let e):
+                    self.notice("登记资源失败：" + e.message)
+                }
+            }
+        }
+    }
+
     /// 点下载按钮时调。已经下完/正在下的不重复加。
     func enqueue(resource: WBResource) {
+        // 历史拆出来的卡片没有正式资源 id，先登记再下载，换链才找得到人
+        if resource.isLegacy {
+            APIClient.shared.createResource(
+                name: resource.name, kind: resource.mediaKind, url: resource.url,
+                size: resource.size, mime: resource.mime ?? "", employee: resource.employee) { result in
+                DispatchQueue.main.async {
+                    switch result {
+                    case .success(var created):
+                        created.expired = resource.expired
+                        if resource.expired {
+                            APIClient.shared.refreshResource(id: created.id) { _ in }
+                            self.notice("旧链接失效，已喊员工换新，换好自动下载")
+                        }
+                        self.enqueue(resource: created)
+                    case .failure(let e):
+                        self.notice("加入下载失败：" + e.message)
+                    }
+                }
+            }
+            return
+        }
         DispatchQueue.main.async {
             if let existing = self.items.first(where: { $0.resourceId == resource.id && !$0.resourceId.isEmpty }) {
                 if existing.state == "done" {

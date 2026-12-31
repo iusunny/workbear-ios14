@@ -96,6 +96,8 @@ struct WBResource: Decodable {
     var employee: String? = nil
     var size: Int64 = 0
     var mime: String? = nil
+    var expired: Bool = false   // 旧 bearme 直链已失效，点刷新喊员工换新
+    var isLegacy: Bool { id.hasPrefix("legacy-") }
 
     init() {}
 
@@ -108,6 +110,7 @@ struct WBResource: Decodable {
         employee = flexString(c, "employee")
         size = Int64(flexDouble(c, "size") ?? 0)
         mime = flexString(c, "mime")
+        expired = flexBool(c, "expired") ?? false
     }
 
     /// 归一化类型：优先 kind，其次 mime，最后看扩展名
@@ -145,6 +148,7 @@ struct Message: Decodable {
     var quoteId: String? = nil
     var recalled: Bool = false
     var ownerVerified: Bool = false
+    var sortKey: Double = 0   // 历史多图拆开后保持顺序
 
     init() {}
 
@@ -162,6 +166,7 @@ struct Message: Decodable {
         quoteId = flexString(c, "quote_id")
         recalled = flexBool(c, "recalled") ?? false
         ownerVerified = flexBool(c, "owner_verified") ?? false
+        sortKey = ts
     }
 
     /// 是不是胖叔叔自己发的（服务器约定 sender=owner）
@@ -281,5 +286,120 @@ struct ResourceCreateResponse: Decodable {
                 resource = r
             }
         }
+    }
+}
+
+
+// MARK: - 历史消息链接解析（【大图】/直链 mp4/png 等）
+
+extension Message {
+    /// 把一条历史文字消息拆成：文字 + 每张图/每个视频一条卡片消息。
+    /// 已有 resource 的不拆。旧 peer.bearme.../files/<id> 换 workbear 域名救活；
+    /// 员工 bearme 直链已失效，标 expired，点刷新喊员工换新。
+    func expandedLegacy() -> [Message] {
+        if resource != nil || recalled || kind == "system" { return [self] }
+        let pattern = "https?://[^\\s<>\"'，。；：、）】]+"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [self] }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        if matches.isEmpty { return [self] }
+
+        let imageExts = ["jpg", "jpeg", "png", "gif", "webp", "heic", "bmp"]
+        let videoExts = ["mp4", "mov", "m4v", "webm", "mkv", "avi"]
+        let voiceExts = ["m4a", "mp3", "wav", "aac", "ogg", "amr"]
+        let fileExts = ["pdf", "zip", "rar", "7z", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt"]
+
+        var resources: [WBResource] = []
+        var cleaned = text
+        for (i, m) in matches.enumerated() {
+            var urlStr = ns.substring(with: m.range)
+            while let last = urlStr.last, ".,;:!?)]".contains(last) { urlStr.removeLast() }
+            guard let url = URL(string: urlStr), let host = url.host?.lowercased() else { continue }
+            let path = url.path
+            let ext = (path as NSString).pathExtension.lowercased()
+            // 【大图】IMG_0163.png 后面跟链接：名字和类型从标记拿
+            var labelName: String? = nil
+            var labelKind: String? = nil
+            let before = ns.substring(to: m.range.location)
+            for (mark, kind) in [("【大图】", "image"), ("【图片】", "image"),
+                                 ("【视频】", "video"), ("【语音】", "voice"),
+                                 ("【文件】", "file")] {
+                if let r = before.range(of: mark, options: .backwards) {
+                    let tail = String(before[r.upperBound...])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !tail.contains("\n\n") && tail.count < 120 {
+                        labelKind = kind
+                        let firstLine = tail.split(separator: "\n").first.map(String.init) ?? ""
+                        let nm = firstLine.trimmingCharacters(in: .whitespaces)
+                        if !nm.isEmpty && !nm.contains(" ") { labelName = nm }
+                    }
+                }
+            }
+            let kind: String
+            if let lk = labelKind { kind = lk }
+            else if imageExts.contains(ext) { kind = "image" }
+            else if videoExts.contains(ext) { kind = "video" }
+            else if voiceExts.contains(ext) { kind = "voice" }
+            else if fileExts.contains(ext) { kind = "file" }
+            else if path.hasPrefix("/files/") && host.contains("bearme") { kind = "file" }
+            else { continue }  // 普通网页链接不做卡片
+
+            var finalURL = urlStr
+            var expired = false
+            if path.hasPrefix("/files/") && (host.contains("bearme") || host.contains("pangshushu")) {
+                // 文件还在群聊服务器上，换新域名就能打开
+                finalURL = "https://workbear.dpdns.org" + path
+                if let q = url.query, !q.isEmpty { finalURL += "?" + q }
+            } else if host.contains("bearme.dpdns.org") || host.contains("pangshushu.dpdns.org") {
+                expired = true  // 员工旧直链，域名已被封
+            }
+            var res = WBResource()
+            res.id = "legacy-\(id)-\(i)"
+            res.name = labelName ?? (path as NSString).lastPathComponent
+            if res.name.isEmpty { res.name = "文件" }
+            res.kind = kind
+            res.url = finalURL
+            res.employee = displayName
+            res.expired = expired
+            res.mime = kind == "image" ? "image/jpeg"
+                : kind == "video" ? "video/mp4"
+                : kind == "voice" ? "audio/mp4" : "application/octet-stream"
+            resources.append(res)
+            cleaned = cleaned.replacingOccurrences(of: urlStr, with: "")
+            if let ln = labelName {
+                cleaned = cleaned.replacingOccurrences(of: "【大图】" + ln, with: "")
+                cleaned = cleaned.replacingOccurrences(of: "【图片】" + ln, with: "")
+                cleaned = cleaned.replacingOccurrences(of: "【视频】" + ln, with: "")
+                cleaned = cleaned.replacingOccurrences(of: "【语音】" + ln, with: "")
+                cleaned = cleaned.replacingOccurrences(of: "【文件】" + ln, with: "")
+            }
+        }
+        if resources.isEmpty { return [self] }
+        cleaned = cleaned
+            .replacingOccurrences(of: "【大图】", with: "")
+            .replacingOccurrences(of: "【图片】", with: "")
+            .replacingOccurrences(of: "【视频】", with: "")
+        let lines = cleaned.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        var kept: [String] = []
+        for line in lines {
+            if line.isEmpty && (kept.last?.isEmpty ?? true) { continue }
+            kept.append(line)
+        }
+        cleaned = kept.joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var out: [Message] = []
+        for (i, res) in resources.enumerated() {
+            var copy = self
+            copy.id = "\(id)-legacy\(i)"
+            copy.text = i == 0 ? cleaned : ""
+            copy.kind = res.kind
+            copy.resource = res
+            copy.resourceId = res.id
+            copy.sortKey = ts + Double(i) * 0.001
+            out.append(copy)
+        }
+        return out
     }
 }

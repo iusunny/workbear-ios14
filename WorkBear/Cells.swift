@@ -23,6 +23,7 @@ final class MessageCell: UITableViewCell {
     private let fileSubLabel = UILabel()
     private let voiceLabel = UILabel()
     private let downloadButton = UIButton(type: .custom)
+    private let expiredLabel = UILabel()
     private let systemLabel = UILabel()
 
     private var message: Message?
@@ -99,6 +100,15 @@ final class MessageCell: UITableViewCell {
         downloadButton.tintColor = .white
         downloadButton.addTarget(self, action: #selector(downloadTapped), for: .touchUpInside)
         resourceContainer.addSubview(downloadButton)
+        resourceContainer.bringSubviewToFront(downloadButton)
+
+        expiredLabel.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+        expiredLabel.textColor = .white
+        expiredLabel.textAlignment = .center
+        expiredLabel.numberOfLines = 0
+        expiredLabel.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        expiredLabel.isHidden = true
+        resourceContainer.addSubview(expiredLabel)
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(resourceTapped))
         resourceContainer.addGestureRecognizer(tap)
@@ -180,6 +190,11 @@ final class MessageCell: UITableViewCell {
         if let res = res, !res.url.isEmpty {
             resourceContainer.isHidden = false
             downloadButton.isHidden = false
+            expiredLabel.isHidden = !res.expired
+            resourceContainer.bringSubviewToFront(downloadButton)
+            if res.expired {
+                expiredLabel.text = "链接失效\n点这里刷新直链"
+            }
             switch res.mediaKind {
             case "image":
                 mediaImageView.isHidden = false
@@ -355,6 +370,7 @@ final class MessageCell: UITableViewCell {
             fileTitleLabel.frame = CGRect(x: 50, y: 7, width: m.resourceW - 92, height: 20)
             fileSubLabel.frame = CGRect(x: 50, y: 28, width: m.resourceW - 92, height: 16)
             voiceLabel.frame = CGRect(x: 12, y: 0, width: m.resourceW - 54, height: m.resourceH)
+            expiredLabel.frame = resourceContainer.bounds
             downloadButton.frame = CGRect(x: m.resourceW - 36, y: m.resourceH - 36,
                                           width: 30, height: 30)
         }
