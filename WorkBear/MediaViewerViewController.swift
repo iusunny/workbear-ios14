@@ -319,12 +319,17 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         try? session.setCategory(.playback, mode: .moviePlayback, options: [])
         try? session.setActive(true)
 
-        var options: [String: Any]? = nil
+        var headers: [String: String] = [:]
+        if ImageLoader.isServeo(url) {
+            headers["serveo-skip-browser-warning"] = "true"
+        }
         if let base = URL(string: APIClient.shared.baseURLString),
            url.host == base.host,
            let t = APIClient.shared.token, !t.isEmpty {
-            options = ["AVURLAssetHTTPHeaderFieldsKey": ["X-Token": t]]
+            headers["X-Token"] = t
         }
+        let options: [String: Any]? = headers.isEmpty ? nil
+            : ["AVURLAssetHTTPHeaderFieldsKey": headers]
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 5

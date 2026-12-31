@@ -389,12 +389,19 @@ final class APIClient {
         }
     }
 
-    /// 直链过期时喊员工换新链接。服务器之后会发 kind=resource_update 的消息回来。
-    func refreshResource(id: String, completion: @escaping (Result<Void, APIError>) -> Void) {
+    /// 直链过期时喊员工换新链接。服务器先验链接：还有效返回 still_valid 不派活；
+    /// 真过期返回 requested，之后发 kind=resource_update 消息回来。
+    func refreshResource(id: String, completion: @escaping (Result<String, APIError>) -> Void) {
         raw(path: "/api/resources/refresh", method: "POST", body: ["id": Int(id) ?? id]) { result in
             switch result {
             case .failure(let e): completion(.failure(e))
-            case .success: completion(.success(()))
+            case .success(let data):
+                var status = "requested"
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let s = obj["status"] as? String, !s.isEmpty {
+                    status = s
+                }
+                completion(.success(status))
             }
         }
     }

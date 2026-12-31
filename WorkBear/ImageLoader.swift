@@ -16,9 +16,18 @@ final class ImageLoader {
         cache.countLimit = 200
     }
 
+    /// Serveo 免费隧道对浏览器有警告页，App 请求带这个头跳过（官方文档给的）
+    static func isServeo(_ url: URL) -> Bool {
+        guard let host = url.host else { return false }
+        return host.hasSuffix("serveo.net") || host.hasSuffix("serveousercontent.com")
+    }
+
     static func request(for urlString: String) -> URLRequest? {
         guard let url = URL(string: urlString) else { return nil }
         var req = URLRequest(url: url)
+        if isServeo(url) {
+            req.setValue("true", forHTTPHeaderField: "serveo-skip-browser-warning")
+        }
         if let base = URL(string: APIClient.shared.baseURLString),
            url.host == base.host,
            let t = APIClient.shared.token, !t.isEmpty {
@@ -70,12 +79,17 @@ final class ImageLoader {
             return
         }
         DispatchQueue.global(qos: .userInitiated).async {
-            var options: [String: Any]? = nil
+            var headers: [String: String] = [:]
+            if ImageLoader.isServeo(url) {
+                headers["serveo-skip-browser-warning"] = "true"
+            }
             if let base = URL(string: APIClient.shared.baseURLString),
                url.host == base.host,
                let t = APIClient.shared.token, !t.isEmpty {
-                options = ["AVURLAssetHTTPHeaderFieldsKey": ["X-Token": t]]
+                headers["X-Token"] = t
             }
+            let options: [String: Any]? = headers.isEmpty ? nil
+                : ["AVURLAssetHTTPHeaderFieldsKey": headers]
             let asset = AVURLAsset(url: url, options: options)
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true

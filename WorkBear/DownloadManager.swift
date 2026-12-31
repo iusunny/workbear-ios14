@@ -69,6 +69,8 @@ final class DownloadManager: NSObject {
         let cfg = URLSessionConfiguration.background(withIdentifier: "com.workbear.app.downloads")
         cfg.sessionSendsLaunchEvents = true
         cfg.isDiscretionary = false
+        cfg.timeoutIntervalForRequest = 120
+        cfg.allowsCellularAccess = true
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
         loadItems()
         // App 被杀时正在下的，后台 session 还在跑，重新接上
@@ -163,7 +165,13 @@ final class DownloadManager: NSObject {
                 }
                 // 失败/暂停/等换链的：更新链接重新排队
                 if let idx = self.items.firstIndex(where: { $0.id == existing.id }) {
-                    if !resource.url.isEmpty { self.items[idx].url = resource.url }
+                    if !resource.url.isEmpty && resource.url != self.items[idx].url {
+                        self.items[idx].url = resource.url
+                        // 链接换了，旧断点数据绑的是旧隧道地址，留着续传必报未知错误码-1，删掉从头下
+                        try? FileManager.default.removeItem(
+                            at: self.resumeDataURL(itemId: self.items[idx].id))
+                        self.items[idx].progress = 0
+                    }
                     if let t = resource.thumbUrl { self.items[idx].thumbUrl = t }
                     if let e = resource.expiresAt { self.items[idx].expiresAt = e }
                     self.items[idx].state = "queued"
@@ -341,6 +349,17 @@ final class DownloadManager: NSObject {
         notice("「\(item.name)」链接过期了，已喊员工换新链接，等一下")
         APIClient.shared.refreshResource(id: item.resourceId) { result in
             DispatchQueue.main.async {
+                if case .success(let status) = result, status == "still_valid" {
+                    // 服务器验过链接还能用，没派活：别等换链，直接接着下
+                    if let idx = self.items.firstIndex(where: { $0.id == item.id }),
+                       self.items[idx].state == "waiting" {
+                        self.items[idx].state = "queued"
+                        self.items[idx].errorText = nil
+                        self.saveAndNotify()
+                        self.notice("「\(item.name)」链接还能用，继续下载")
+                        self.pumpQueue()
+                    }
+                }
                 if case .failure = result {
                     if let idx = self.items.firstIndex(where: { $0.id == item.id }),
                        self.items[idx].state == "waiting" {
@@ -359,18 +378,32 @@ final class DownloadManager: NSObject {
         DispatchQueue.main.async {
             var changed = false
             for i in self.items.indices where self.items[i].resourceId == resource.id {
-                if !resource.url.isEmpty {
+                if !resource.url.isEmpty && resource.url != self.items[i].url {
                     self.items[i].url = resource.url
+                    // 换了新隧道链接，旧断点数据作废，删掉免得续传报未知错误码-1
+                    try? FileManager.default.removeItem(
+                        at: self.resumeDataURL(itemId: self.items[i].id))
+                    if self.items[i].state != "done" {
+                        self.items[i].progress = 0
+                    }
+                    changed = true
                 }
                 if let t = resource.thumbUrl { self.items[i].thumbUrl = t }
                 if let e = resource.expiresAt { self.items[i].expiresAt = e }
                 if self.items[i].state == "waiting" || self.items[i].state == "failed" {
+                    // 链接没换（同链接确认有效）就保留断点接着下；换了的上面已删旧断点
                     self.items[i].state = "queued"
                     self.items[i].errorText = nil
-                    self.items[i].progress = 0
-                    try? FileManager.default.removeItem(
-                        at: self.resumeDataURL(itemId: self.items[i].id))
                     changed = true
+                }
+                if changed && self.items[i].state == "downloading"
+                    && self.activeItemId == self.items[i].id {
+                    // 正在下旧链接、员工换了新链接：停旧的，用新链接重新排队
+                    self.activeTask?.cancel()
+                    self.activeTask = nil
+                    self.activeItemId = nil
+                    self.items[i].state = "queued"
+                    self.items[i].errorText = nil
                 }
             }
             if changed {
@@ -409,12 +442,10 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
         guard let itemId = downloadTask.taskDescription else { return }
-        let progress: Double
-        if totalBytesExpectedToWrite > 0 {
-            progress = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
-        } else {
-            progress = 0
-        }
+        let knownSize = items.first(where: { $0.id == itemId })?.size ?? 0
+        let total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : knownSize
+        let progress: Double = total > 0
+            ? min(1, Double(totalBytesWritten) / Double(total)) : 0
         DispatchQueue.main.async {
             if let idx = self.items.firstIndex(where: { $0.id == itemId }) {
                 // 进度变化不大就不刷，省电
@@ -504,6 +535,30 @@ extension DownloadManager: URLSessionDownloadDelegate {
         let ns = error as NSError
         if ns.code == NSURLErrorCancelled {
             return   // 暂停/删除主动取消的，pause() 里已经处理了
+        }
+        if ns.code == NSURLErrorUnknown {
+            // 未知错误码-1：多半是断点数据跟当前链接对不上（旧隧道链接的断点
+            // 拿来续新链接，或服务器没给校验头）。清掉断点自动从头重下，
+            // 不把「未知错误」甩给老板。清过一次还报-1就不再自动重试，防死循环。
+            let resumeFile = resumeDataURL(itemId: itemId)
+            if FileManager.default.fileExists(atPath: resumeFile.path) {
+                try? FileManager.default.removeItem(at: resumeFile)
+                DispatchQueue.main.async {
+                    if self.activeItemId == itemId {
+                        self.activeTask = nil
+                        self.activeItemId = nil
+                    }
+                    if let idx = self.items.firstIndex(where: { $0.id == itemId }) {
+                        self.items[idx].state = "queued"
+                        self.items[idx].progress = 0
+                        self.items[idx].errorText = nil
+                        self.saveAndNotify()
+                        self.notice("「\(self.items[idx].name)」断点对不上，已自动重新下载")
+                    }
+                    self.pumpQueue()
+                }
+                return
+            }
         }
         // 系统给了 resumeData 就存下来，下次续传
         if let data = ns.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
