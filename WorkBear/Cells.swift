@@ -1,0 +1,498 @@
+import UIKit
+
+// MARK: - 聊天消息格子（手动排版，高度自己算）
+
+final class MessageCell: UITableViewCell {
+    static let reuseId = "MessageCell"
+
+    var onTapResource: (() -> Void)?
+    var onDownload: (() -> Void)?
+    var onTapVoice: (() -> Void)?
+
+    private let avatarView = UIImageView()
+    private let nameLabel = UILabel()
+    private let timeLabel = UILabel()
+    private let bubbleView = UIView()
+    private let quoteLabel = UILabel()
+    private let textLabel2 = UILabel()
+    private let resourceContainer = UIView()
+    private let mediaImageView = UIImageView()
+    private let playIconView = UIImageView()
+    private let fileIconView = UIImageView()
+    private let fileTitleLabel = UILabel()
+    private let fileSubLabel = UILabel()
+    private let voiceLabel = UILabel()
+    private let downloadButton = UIButton(type: .custom)
+    private let systemLabel = UILabel()
+
+    private var message: Message?
+    private var quoteText: String?
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
+
+        avatarView.layer.cornerRadius = 6
+        avatarView.layer.masksToBounds = true
+        avatarView.contentMode = .scaleAspectFill
+        contentView.addSubview(avatarView)
+
+        nameLabel.font = UIFont.systemFont(ofSize: 12)
+        nameLabel.textColor = UIColor.darkGray
+        contentView.addSubview(nameLabel)
+
+        timeLabel.font = UIFont.systemFont(ofSize: 11)
+        timeLabel.textColor = UIColor.gray
+        contentView.addSubview(timeLabel)
+
+        bubbleView.layer.cornerRadius = 10
+        contentView.addSubview(bubbleView)
+
+        quoteLabel.font = UIFont.systemFont(ofSize: 13)
+        quoteLabel.textColor = UIColor.darkGray
+        quoteLabel.numberOfLines = 2
+        quoteLabel.backgroundColor = UIColor.black.withAlphaComponent(0.06)
+        quoteLabel.layer.cornerRadius = 6
+        quoteLabel.layer.masksToBounds = true
+        bubbleView.addSubview(quoteLabel)
+
+        textLabel2.font = UIFont.systemFont(ofSize: 16)
+        textLabel2.numberOfLines = 0
+        bubbleView.addSubview(textLabel2)
+
+        resourceContainer.layer.cornerRadius = 8
+        resourceContainer.layer.masksToBounds = true
+        bubbleView.addSubview(resourceContainer)
+
+        mediaImageView.contentMode = .scaleAspectFill
+        mediaImageView.layer.masksToBounds = true
+        resourceContainer.addSubview(mediaImageView)
+
+        playIconView.image = UIImage(systemName: "play.circle.fill")
+        playIconView.tintColor = UIColor.white.withAlphaComponent(0.92)
+        playIconView.contentMode = .scaleAspectFit
+        resourceContainer.addSubview(playIconView)
+
+        fileIconView.image = UIImage(systemName: "doc.fill")
+        fileIconView.tintColor = WBColor.accent
+        fileIconView.contentMode = .scaleAspectFit
+        resourceContainer.addSubview(fileIconView)
+
+        fileTitleLabel.font = UIFont.systemFont(ofSize: 15)
+        fileTitleLabel.numberOfLines = 1
+        fileTitleLabel.lineBreakMode = .byTruncatingMiddle
+        resourceContainer.addSubview(fileTitleLabel)
+
+        fileSubLabel.font = UIFont.systemFont(ofSize: 12)
+        fileSubLabel.textColor = UIColor.gray
+        resourceContainer.addSubview(fileSubLabel)
+
+        voiceLabel.font = UIFont.systemFont(ofSize: 15)
+        resourceContainer.addSubview(voiceLabel)
+
+        // 每资源右下角下载按钮
+        downloadButton.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        downloadButton.layer.cornerRadius = 15
+        downloadButton.setImage(UIImage(systemName: "arrow.down"), for: .normal)
+        downloadButton.tintColor = .white
+        downloadButton.addTarget(self, action: #selector(downloadTapped), for: .touchUpInside)
+        resourceContainer.addSubview(downloadButton)
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(resourceTapped))
+        resourceContainer.addGestureRecognizer(tap)
+        resourceContainer.isUserInteractionEnabled = true
+
+        systemLabel.font = UIFont.systemFont(ofSize: 12)
+        systemLabel.textColor = UIColor.gray
+        systemLabel.textAlignment = .center
+        systemLabel.numberOfLines = 0
+        contentView.addSubview(systemLabel)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        onTapResource = nil
+        onDownload = nil
+        onTapVoice = nil
+        mediaImageView.image = nil
+        avatarView.image = nil
+    }
+
+    @objc private func downloadTapped() { onDownload?() }
+
+    @objc private func resourceTapped() {
+        if message?.resource?.mediaKind == "voice" {
+            onTapVoice?()
+        } else {
+            onTapResource?()
+        }
+    }
+
+    func configure(message: Message, quoteText: String?, avatarURL: String?) {
+        self.message = message
+        self.quoteText = quoteText
+
+        let isSystem = message.kind == "system"
+        systemLabel.isHidden = !isSystem
+        avatarView.isHidden = isSystem || message.isMine
+        nameLabel.isHidden = isSystem || message.isMine
+        timeLabel.isHidden = isSystem
+        bubbleView.isHidden = isSystem
+        if isSystem {
+            systemLabel.text = message.text
+            setNeedsLayout()
+            return
+        }
+
+        nameLabel.text = message.displayName + (message.ownerVerified && !message.isMine ? " ✓" : "")
+        timeLabel.text = WBFormat.time(message.ts)
+        avatarView.wbLoad(urlString: avatarURL,
+                          placeholder: wbAvatarPlaceholder(name: message.displayName, size: 72))
+
+        bubbleView.backgroundColor = message.isMine ? WBColor.bubbleMine : WBColor.bubbleOther
+
+        if message.recalled {
+            textLabel2.text = "这条消息撤回了"
+            textLabel2.textColor = UIColor.gray
+            quoteLabel.isHidden = true
+            resourceContainer.isHidden = true
+            setNeedsLayout()
+            return
+        }
+        textLabel2.textColor = UIColor.black
+
+        if let q = quoteText, !q.isEmpty {
+            quoteLabel.isHidden = false
+            quoteLabel.text = "  " + q
+        } else {
+            quoteLabel.isHidden = true
+        }
+
+        let res = message.resource
+        let showText = !message.text.isEmpty && message.text != (res?.name ?? "")
+        textLabel2.text = showText ? message.text : nil
+        textLabel2.isHidden = !showText
+
+        if let res = res, !res.url.isEmpty {
+            resourceContainer.isHidden = false
+            downloadButton.isHidden = false
+            switch res.mediaKind {
+            case "image":
+                mediaImageView.isHidden = false
+                playIconView.isHidden = true
+                fileIconView.isHidden = true
+                fileTitleLabel.isHidden = true
+                fileSubLabel.isHidden = true
+                voiceLabel.isHidden = true
+                resourceContainer.backgroundColor = UIColor.black.withAlphaComponent(0.08)
+                mediaImageView.wbLoad(urlString: res.url)
+            case "video":
+                mediaImageView.isHidden = false
+                playIconView.isHidden = false
+                fileIconView.isHidden = true
+                fileTitleLabel.isHidden = true
+                fileSubLabel.isHidden = true
+                voiceLabel.isHidden = true
+                resourceContainer.backgroundColor = UIColor.black
+                mediaImageView.wbLoadVideoThumbnail(urlString: res.url)
+            case "voice":
+                mediaImageView.isHidden = true
+                playIconView.isHidden = true
+                fileIconView.isHidden = true
+                fileTitleLabel.isHidden = true
+                fileSubLabel.isHidden = true
+                voiceLabel.isHidden = false
+                voiceLabel.text = "▶ 语音  " + WBFormat.size(res.size)
+                resourceContainer.backgroundColor = UIColor.black.withAlphaComponent(0.05)
+            default: // file
+                mediaImageView.isHidden = true
+                playIconView.isHidden = true
+                fileIconView.isHidden = false
+                fileTitleLabel.isHidden = false
+                fileSubLabel.isHidden = false
+                voiceLabel.isHidden = true
+                fileTitleLabel.text = res.name
+                let sizeText = WBFormat.size(res.size)
+                fileSubLabel.text = sizeText.isEmpty ? "文件" : "文件 · " + sizeText
+                resourceContainer.backgroundColor = UIColor.black.withAlphaComponent(0.05)
+            }
+        } else {
+            resourceContainer.isHidden = true
+        }
+        setNeedsLayout()
+    }
+
+    // MARK: 尺寸计算（高度和排版共用一套数）
+
+    private struct Metrics {
+        var headerH: CGFloat = 0
+        var bubbleW: CGFloat = 0
+        var bubbleH: CGFloat = 0
+        var quoteH: CGFloat = 0
+        var textH: CGFloat = 0
+        var textW: CGFloat = 0
+        var resourceW: CGFloat = 0
+        var resourceH: CGFloat = 0
+        var totalH: CGFloat = 0
+    }
+
+    private static func metrics(message: Message, width: CGFloat, quoteText: String?) -> Metrics {
+        var m = Metrics()
+        if message.kind == "system" {
+            let h = message.text.boundingRect(
+                with: CGSize(width: width - 60, height: 200),
+                options: [.usesLineFragmentOrigin],
+                attributes: [.font: UIFont.systemFont(ofSize: 12)], context: nil).height
+            m.totalH = h + 16
+            return m
+        }
+        m.headerH = message.isMine ? 14 : 18
+        let bubbleMaxW = width - (message.isMine ? 76 : 104)
+        let contentMaxW = bubbleMaxW - 20
+
+        if !message.recalled, let q = quoteText, !q.isEmpty {
+            m.quoteH = 30
+        }
+
+        let res = message.recalled ? nil : message.resource
+        let showText: String
+        if message.recalled {
+            showText = "这条消息撤回了"
+        } else if !message.text.isEmpty && message.text != (res?.name ?? "") {
+            showText = message.text
+        } else {
+            showText = ""
+        }
+        if !showText.isEmpty {
+            let rect = showText.boundingRect(
+                with: CGSize(width: contentMaxW, height: 4000),
+                options: [.usesLineFragmentOrigin],
+                attributes: [.font: UIFont.systemFont(ofSize: 16)], context: nil)
+            m.textW = ceil(rect.width)
+            m.textH = ceil(rect.height)
+        }
+
+        if let res = res, !res.url.isEmpty {
+            switch res.mediaKind {
+            case "image", "video":
+                m.resourceW = min(220, contentMaxW)
+                m.resourceH = 165
+            case "voice":
+                m.resourceW = min(180, contentMaxW)
+                m.resourceH = 40
+            default:
+                m.resourceW = min(240, contentMaxW)
+                m.resourceH = 52
+            }
+        }
+
+        let contentW = max(m.textW, m.resourceW, m.quoteH > 0 ? min(200, contentMaxW) : 0)
+        m.bubbleW = min(bubbleMaxW, contentW + 20)
+
+        var h: CGFloat = 10 // 上边距
+        if m.quoteH > 0 { h += m.quoteH + 6 }
+        if m.textH > 0 { h += m.textH }
+        if m.textH > 0 && m.resourceH > 0 { h += 6 }
+        if m.resourceH > 0 { h += m.resourceH }
+        h += 10 // 下边距
+        m.bubbleH = h
+        m.totalH = 6 + m.headerH + 2 + m.bubbleH + 8
+        return m
+    }
+
+    static func height(message: Message, width: CGFloat, quoteText: String?) -> CGFloat {
+        return metrics(message: message, width: width, quoteText: quoteText).totalH
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let message = message else { return }
+        let width = contentView.bounds.width
+        let m = MessageCell.metrics(message: message, width: width, quoteText: quoteText)
+
+        if message.kind == "system" {
+            systemLabel.frame = CGRect(x: 30, y: 8, width: width - 60, height: m.totalH - 16)
+            return
+        }
+
+        let headerY: CGFloat = 6
+        let bubbleY = headerY + m.headerH + 2
+        let bubbleX: CGFloat
+        if message.isMine {
+            bubbleX = width - 12 - m.bubbleW
+            timeLabel.frame = CGRect(x: width - 112, y: headerY, width: 100, height: 14)
+            timeLabel.textAlignment = .right
+        } else {
+            avatarView.frame = CGRect(x: 12, y: headerY, width: 36, height: 36)
+            nameLabel.frame = CGRect(x: 56, y: headerY, width: width - 160, height: 16)
+            timeLabel.frame = CGRect(x: width - 112, y: headerY, width: 100, height: 14)
+            timeLabel.textAlignment = .right
+            bubbleX = 56
+        }
+        bubbleView.frame = CGRect(x: bubbleX, y: bubbleY, width: m.bubbleW, height: m.bubbleH)
+
+        var y: CGFloat = 10
+        if m.quoteH > 0 {
+            quoteLabel.frame = CGRect(x: 10, y: y, width: m.bubbleW - 20, height: m.quoteH)
+            y += m.quoteH + 6
+        }
+        if m.textH > 0 {
+            textLabel2.frame = CGRect(x: 10, y: y, width: m.bubbleW - 20, height: m.textH)
+            y += m.textH
+            if m.resourceH > 0 { y += 6 }
+        }
+        if m.resourceH > 0 {
+            resourceContainer.frame = CGRect(x: 10, y: y, width: m.resourceW, height: m.resourceH)
+            mediaImageView.frame = resourceContainer.bounds
+            playIconView.frame = CGRect(x: (m.resourceW - 52) / 2, y: (m.resourceH - 52) / 2,
+                                        width: 52, height: 52)
+            fileIconView.frame = CGRect(x: 10, y: 10, width: 32, height: 32)
+            fileTitleLabel.frame = CGRect(x: 50, y: 7, width: m.resourceW - 92, height: 20)
+            fileSubLabel.frame = CGRect(x: 50, y: 28, width: m.resourceW - 92, height: 16)
+            voiceLabel.frame = CGRect(x: 12, y: 0, width: m.resourceW - 54, height: m.resourceH)
+            downloadButton.frame = CGRect(x: m.resourceW - 36, y: m.resourceH - 36,
+                                          width: 30, height: 30)
+        }
+    }
+}
+
+// MARK: - 边栏员工卡片（一排：头像/状态/额度/进度条）
+
+final class EmployeeCell: UITableViewCell {
+    static let reuseId = "EmployeeCell"
+
+    private let avatarView = UIImageView()
+    private let statusDot = UIView()
+    private let nameLabel = UILabel()
+    private let statusLabel = UILabel()
+    private let quotaLabel = UILabel()
+    private let progressView = UIProgressView(progressViewStyle: .default)
+    private let extraLabel = UILabel()
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .default
+        backgroundColor = .clear
+
+        avatarView.layer.cornerRadius = 8
+        avatarView.layer.masksToBounds = true
+        avatarView.contentMode = .scaleAspectFill
+        avatarView.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(avatarView)
+
+        statusDot.layer.cornerRadius = 6
+        statusDot.layer.borderWidth = 2
+        statusDot.layer.borderColor = UIColor.white.cgColor
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(statusDot)
+
+        nameLabel.font = UIFont.boldSystemFont(ofSize: 16)
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(nameLabel)
+
+        statusLabel.font = UIFont.systemFont(ofSize: 12)
+        statusLabel.textAlignment = .right
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(statusLabel)
+
+        quotaLabel.font = UIFont.systemFont(ofSize: 12)
+        quotaLabel.textColor = UIColor.darkGray
+        quotaLabel.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(quotaLabel)
+
+        progressView.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(progressView)
+
+        extraLabel.font = UIFont.systemFont(ofSize: 12)
+        extraLabel.textColor = UIColor.darkGray
+        extraLabel.numberOfLines = 1
+        extraLabel.lineBreakMode = .byTruncatingTail
+        extraLabel.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(extraLabel)
+
+        NSLayoutConstraint.activate([
+            avatarView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 12),
+            avatarView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 12),
+            avatarView.widthAnchor.constraint(equalToConstant: 44),
+            avatarView.heightAnchor.constraint(equalToConstant: 44),
+
+            statusDot.trailingAnchor.constraint(equalTo: avatarView.trailingAnchor, constant: 3),
+            statusDot.bottomAnchor.constraint(equalTo: avatarView.bottomAnchor, constant: 3),
+            statusDot.widthAnchor.constraint(equalToConstant: 12),
+            statusDot.heightAnchor.constraint(equalToConstant: 12),
+
+            nameLabel.leadingAnchor.constraint(equalTo: avatarView.trailingAnchor, constant: 10),
+            nameLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 10),
+            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: statusLabel.leadingAnchor, constant: -6),
+
+            statusLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
+            statusLabel.centerYAnchor.constraint(equalTo: nameLabel.centerYAnchor),
+            statusLabel.widthAnchor.constraint(equalToConstant: 86),
+
+            quotaLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
+            quotaLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 3),
+            quotaLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
+
+            progressView.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
+            progressView.topAnchor.constraint(equalTo: quotaLabel.bottomAnchor, constant: 5),
+            progressView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
+            progressView.heightAnchor.constraint(equalToConstant: 5),
+
+            extraLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
+            extraLabel.topAnchor.constraint(equalTo: progressView.bottomAnchor, constant: 5),
+            extraLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
+            extraLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -10)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func configure(employee: Employee) {
+        nameLabel.text = employee.name
+        statusLabel.text = employee.statusText
+        let dotColor: UIColor
+        if employee.busy {
+            dotColor = WBColor.busy
+        } else if employee.online {
+            dotColor = WBColor.online
+        } else {
+            dotColor = WBColor.offline
+        }
+        statusDot.backgroundColor = dotColor
+        statusLabel.textColor = dotColor
+        avatarView.wbLoad(urlString: employee.avatarURL,
+                          placeholder: wbAvatarPlaceholder(name: employee.name, size: 88))
+
+        if let pct = employee.quotaWeekPct {
+            var text = "周额度已用 \(Int(pct.rounded()))%"
+            if let refresh = employee.quotaRefresh, !refresh.isEmpty {
+                text += " · " + refresh
+            }
+            quotaLabel.text = text
+            progressView.isHidden = false
+            progressView.progress = Float(min(max(pct / 100.0, 0), 1))
+            if pct >= 90 {
+                progressView.progressTintColor = WBColor.danger
+            } else if pct >= 70 {
+                progressView.progressTintColor = WBColor.busy
+            } else {
+                progressView.progressTintColor = WBColor.online
+            }
+        } else {
+            quotaLabel.text = "周额度：—"
+            progressView.isHidden = true
+        }
+
+        var parts: [String] = []
+        if let extra = employee.extraTokens, !extra.isEmpty {
+            parts.append("额外词元 " + extra)
+        }
+        parts.append(employee.videoUsedUp ? "视频额度已用完" : "视频额度还有")
+        extraLabel.text = parts.joined(separator: " · ")
+        extraLabel.textColor = employee.videoUsedUp ? WBColor.danger : UIColor.darkGray
+    }
+}

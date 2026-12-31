@@ -1,0 +1,922 @@
+import UIKit
+import AVFoundation
+
+/// 聊天窗口：群聊和 DM 共用。channel = "group" 或 "dm:员工名"
+final class ChatViewController: UIViewController, UITableViewDataSource, UITableViewDelegate,
+    UITextViewDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate,
+    UIDocumentPickerDelegate, AVAudioRecorderDelegate {
+
+    let channel: String
+    let isDM: Bool
+    var showMenuButton = false
+    var onMenuTap: (() -> Void)?
+
+    private var messages: [Message] = []
+    private var lastSeenId = ""
+    private var pollTask: URLSessionDataTask?
+    private var pollStopped = false
+    private var quoteMessage: Message?
+    private var createTaskOn = false
+
+    private let tableView = UITableView()
+    private let inputContainer = UIView()
+    private var inputBottomConstraint: NSLayoutConstraint!
+    private let mentionScroll = UIScrollView()
+    private let quoteBar = UIView()
+    private let quoteBarLabel = UILabel()
+    private let taskToggleButton = UIButton(type: .system)
+    private let textView = UITextView()
+    private let placeholderLabel = UILabel()
+    private let sendButton = UIButton(type: .system)
+
+    private var audioRecorder: AVAudioRecorder?
+    private var recordTimer: Timer?
+    private var recordSeconds = 0
+    private var recordPanel: UIView?
+    private var recordLabel: UILabel?
+    private var recordFileURL: URL?
+    private var audioPlayer: AVAudioPlayer?
+    private var playingVoiceId: String?
+
+    private static let maxUploadBytes = 25 * 1024 * 1024   // 再大就走员工直链
+
+    init(channel: String, title: String, isDM: Bool) {
+        self.channel = channel
+        self.isDM = isDM
+        super.init(nibName: nil, bundle: nil)
+        self.title = title
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit {
+        pollStopped = true
+        pollTask?.cancel()
+        recordTimer?.invalidate()
+    }
+
+    // MARK: - 界面
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = WBColor.chatBackground
+
+        if showMenuButton {
+            navigationItem.leftBarButtonItem = UIBarButtonItem(
+                image: UIImage(systemName: "line.horizontal.3"),
+                style: .plain, target: self, action: #selector(menuTapped))
+        }
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            image: UIImage(systemName: "magnifyingglass"),
+            style: .plain, target: self, action: #selector(searchTapped))
+
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.backgroundColor = WBColor.chatBackground
+        tableView.separatorStyle = .none
+        tableView.register(MessageCell.self, forCellReuseIdentifier: MessageCell.reuseId)
+        tableView.keyboardDismissMode = .interactive
+        tableView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(tableView)
+
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:)))
+        tableView.addGestureRecognizer(longPress)
+
+        buildInputBar()
+
+        NSLayoutConstraint.activate([
+            tableView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            tableView.bottomAnchor.constraint(equalTo: inputContainer.topAnchor),
+
+            inputContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            inputContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+        inputBottomConstraint = inputContainer.bottomAnchor.constraint(
+            equalTo: view.safeAreaLayoutGuide.bottomAnchor)
+        inputBottomConstraint.isActive = true
+
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(keyboardWillChange(_:)),
+            name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(employeesUpdated),
+            name: .wbEmployeesUpdated, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(downloadNotice(_:)),
+            name: .wbDownloadNotice, object: nil)
+
+        loadInitial()
+        startPolling()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // 离线消息补齐：拿上次看到的最后一条之后的
+        if !lastSeenId.isEmpty {
+            APIClient.shared.fetchMessages(channel: channel, since: lastSeenId) { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if case .success(let list) = result, !list.isEmpty {
+                        self.merge(list)
+                        self.tableView.reloadData()
+                        self.scrollToBottom(animated: false)
+                    }
+                }
+            }
+        }
+    }
+
+    override func viewWillTransition(to size: CGSize,
+                                     with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            self?.tableView.reloadData()
+        }
+    }
+
+    private func buildInputBar() {
+        inputContainer.backgroundColor = UIColor(red: 0.97, green: 0.97, blue: 0.97, alpha: 1)
+        inputContainer.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(inputContainer)
+
+        // @人选择条（输入 @ 时出现）
+        mentionScroll.isHidden = true
+        mentionScroll.showsHorizontalScrollIndicator = false
+        mentionScroll.backgroundColor = UIColor.white
+        mentionScroll.translatesAutoresizingMaskIntoConstraints = false
+        inputContainer.addSubview(mentionScroll)
+
+        // 引用条
+        quoteBar.isHidden = true
+        quoteBar.backgroundColor = UIColor.black.withAlphaComponent(0.05)
+        quoteBar.translatesAutoresizingMaskIntoConstraints = false
+        inputContainer.addSubview(quoteBar)
+        quoteBarLabel.font = UIFont.systemFont(ofSize: 13)
+        quoteBarLabel.textColor = UIColor.darkGray
+        quoteBarLabel.numberOfLines = 1
+        quoteBarLabel.lineBreakMode = .byTruncatingTail
+        quoteBarLabel.translatesAutoresizingMaskIntoConstraints = false
+        quoteBar.addSubview(quoteBarLabel)
+        let quoteCancel = UIButton(type: .system)
+        quoteCancel.setImage(UIImage(systemName: "xmark.circle.fill"), for: .normal)
+        quoteCancel.tintColor = UIColor.gray
+        quoteCancel.addTarget(self, action: #selector(cancelQuote), for: .touchUpInside)
+        quoteCancel.translatesAutoresizingMaskIntoConstraints = false
+        quoteBar.addSubview(quoteCancel)
+        NSLayoutConstraint.activate([
+            quoteBarLabel.leadingAnchor.constraint(equalTo: quoteBar.leadingAnchor, constant: 12),
+            quoteBarLabel.centerYAnchor.constraint(equalTo: quoteBar.centerYAnchor),
+            quoteBarLabel.trailingAnchor.constraint(equalTo: quoteCancel.leadingAnchor, constant: -8),
+            quoteCancel.trailingAnchor.constraint(equalTo: quoteBar.trailingAnchor, constant: -10),
+            quoteCancel.centerYAnchor.constraint(equalTo: quoteBar.centerYAnchor),
+            quoteCancel.widthAnchor.constraint(equalToConstant: 28),
+            quoteCancel.heightAnchor.constraint(equalToConstant: 28)
+        ])
+
+        // DM 派活勾选
+        taskToggleButton.setTitle("☐ 这条派活进看板", for: .normal)
+        taskToggleButton.titleLabel?.font = UIFont.systemFont(ofSize: 13)
+        taskToggleButton.contentHorizontalAlignment = .left
+        taskToggleButton.addTarget(self, action: #selector(toggleCreateTask), for: .touchUpInside)
+        taskToggleButton.isHidden = !isDM
+        taskToggleButton.translatesAutoresizingMaskIntoConstraints = false
+        inputContainer.addSubview(taskToggleButton)
+
+        let plusButton = UIButton(type: .system)
+        plusButton.setImage(UIImage(systemName: "plus.circle"), for: .normal)
+        plusButton.tintColor = UIColor.darkGray
+        plusButton.addTarget(self, action: #selector(plusTapped), for: .touchUpInside)
+        plusButton.translatesAutoresizingMaskIntoConstraints = false
+        inputContainer.addSubview(plusButton)
+
+        let atButton = UIButton(type: .system)
+        atButton.setTitle("@", for: .normal)
+        atButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: 18)
+        atButton.tintColor = UIColor.darkGray
+        atButton.addTarget(self, action: #selector(atTapped), for: .touchUpInside)
+        atButton.translatesAutoresizingMaskIntoConstraints = false
+        inputContainer.addSubview(atButton)
+
+        let micButton = UIButton(type: .system)
+        micButton.setImage(UIImage(systemName: "mic"), for: .normal)
+        micButton.tintColor = UIColor.darkGray
+        micButton.addTarget(self, action: #selector(micTapped), for: .touchUpInside)
+        micButton.translatesAutoresizingMaskIntoConstraints = false
+        inputContainer.addSubview(micButton)
+
+        textView.font = UIFont.systemFont(ofSize: 16)
+        textView.layer.cornerRadius = 8
+        textView.layer.borderWidth = 0.5
+        textView.layer.borderColor = UIColor.lightGray.cgColor
+        textView.delegate = self
+        textView.translatesAutoresizingMaskIntoConstraints = false
+        inputContainer.addSubview(textView)
+
+        placeholderLabel.text = isDM ? "发消息…勾上派活就进看板" : "发消息…输入 @ 可以喊人"
+        placeholderLabel.font = UIFont.systemFont(ofSize: 15)
+        placeholderLabel.textColor = UIColor.lightGray
+        placeholderLabel.translatesAutoresizingMaskIntoConstraints = false
+        inputContainer.addSubview(placeholderLabel)
+
+        sendButton.setTitle("发送", for: .normal)
+        sendButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: 15)
+        sendButton.backgroundColor = WBColor.accent
+        sendButton.setTitleColor(.white, for: .normal)
+        sendButton.layer.cornerRadius = 8
+        sendButton.addTarget(self, action: #selector(sendTapped), for: .touchUpInside)
+        sendButton.translatesAutoresizingMaskIntoConstraints = false
+        inputContainer.addSubview(sendButton)
+
+        NSLayoutConstraint.activate([
+            mentionScroll.topAnchor.constraint(equalTo: inputContainer.topAnchor),
+            mentionScroll.leadingAnchor.constraint(equalTo: inputContainer.leadingAnchor),
+            mentionScroll.trailingAnchor.constraint(equalTo: inputContainer.trailingAnchor),
+
+            quoteBar.topAnchor.constraint(equalTo: mentionScroll.bottomAnchor),
+            quoteBar.leadingAnchor.constraint(equalTo: inputContainer.leadingAnchor),
+            quoteBar.trailingAnchor.constraint(equalTo: inputContainer.trailingAnchor),
+
+            taskToggleButton.topAnchor.constraint(equalTo: quoteBar.bottomAnchor),
+            taskToggleButton.leadingAnchor.constraint(equalTo: inputContainer.leadingAnchor, constant: 12),
+            taskToggleButton.heightAnchor.constraint(equalToConstant: isDM ? 30 : 0),
+
+            plusButton.leadingAnchor.constraint(equalTo: inputContainer.leadingAnchor, constant: 6),
+            plusButton.bottomAnchor.constraint(equalTo: inputContainer.bottomAnchor, constant: -8),
+            plusButton.widthAnchor.constraint(equalToConstant: 36),
+            plusButton.heightAnchor.constraint(equalToConstant: 36),
+
+            atButton.leadingAnchor.constraint(equalTo: plusButton.trailingAnchor, constant: 2),
+            atButton.bottomAnchor.constraint(equalTo: inputContainer.bottomAnchor, constant: -8),
+            atButton.widthAnchor.constraint(equalToConstant: 32),
+            atButton.heightAnchor.constraint(equalToConstant: 36),
+
+            micButton.leadingAnchor.constraint(equalTo: atButton.trailingAnchor, constant: 2),
+            micButton.bottomAnchor.constraint(equalTo: inputContainer.bottomAnchor, constant: -8),
+            micButton.widthAnchor.constraint(equalToConstant: 36),
+            micButton.heightAnchor.constraint(equalToConstant: 36),
+
+            sendButton.trailingAnchor.constraint(equalTo: inputContainer.trailingAnchor, constant: -8),
+            sendButton.bottomAnchor.constraint(equalTo: inputContainer.bottomAnchor, constant: -8),
+            sendButton.widthAnchor.constraint(equalToConstant: 58),
+            sendButton.heightAnchor.constraint(equalToConstant: 36),
+
+            textView.leadingAnchor.constraint(equalTo: micButton.trailingAnchor, constant: 6),
+            textView.trailingAnchor.constraint(equalTo: sendButton.leadingAnchor, constant: -6),
+            textView.topAnchor.constraint(equalTo: taskToggleButton.bottomAnchor, constant: 6),
+            textView.bottomAnchor.constraint(equalTo: inputContainer.bottomAnchor, constant: -8),
+            textView.heightAnchor.constraint(equalToConstant: 40),
+
+            placeholderLabel.leadingAnchor.constraint(equalTo: textView.leadingAnchor, constant: 8),
+            placeholderLabel.centerYAnchor.constraint(equalTo: textView.centerYAnchor)
+        ])
+        // 隐藏的条高度归零：两条高度约束二选一开关
+        mentionFullHeight = mentionScroll.heightAnchor.constraint(equalToConstant: 44)
+        mentionHeightConstraint = mentionScroll.heightAnchor.constraint(equalToConstant: 0)
+        quoteFullHeight = quoteBar.heightAnchor.constraint(equalToConstant: 34)
+        quoteHeightConstraint = quoteBar.heightAnchor.constraint(equalToConstant: 0)
+        mentionHeightConstraint.isActive = true
+        quoteHeightConstraint.isActive = true
+    }
+
+    private var mentionHeightConstraint: NSLayoutConstraint!
+    private var mentionFullHeight: NSLayoutConstraint!
+    private var quoteHeightConstraint: NSLayoutConstraint!
+    private var quoteFullHeight: NSLayoutConstraint!
+
+    private func setMentionBarVisible(_ visible: Bool) {
+        mentionScroll.isHidden = !visible
+        mentionHeightConstraint.isActive = !visible
+        mentionFullHeight.isActive = visible
+        if visible { rebuildMentionButtons() }
+        view.layoutIfNeeded()
+    }
+
+    private func rebuildMentionButtons() {
+        mentionScroll.subviews.forEach { $0.removeFromSuperview() }
+        var x: CGFloat = 10
+        let names = ["全体"] + EmployeeStore.shared.employees.map { $0.name }
+        for name in names {
+            let b = UIButton(type: .system)
+            b.setTitle("@" + name, for: .normal)
+            b.titleLabel?.font = UIFont.systemFont(ofSize: 15)
+            b.backgroundColor = UIColor.black.withAlphaComponent(0.06)
+            b.layer.cornerRadius = 14
+            b.contentEdgeInsets = UIEdgeInsets(top: 5, left: 12, bottom: 5, right: 12)
+            b.sizeToFit()
+            b.frame = CGRect(x: x, y: 7, width: b.frame.width, height: 30)
+            b.addTarget(self, action: #selector(mentionPicked(_:)), for: .touchUpInside)
+            b.accessibilityLabel = name
+            mentionScroll.addSubview(b)
+            x += b.frame.width + 8
+        }
+        mentionScroll.contentSize = CGSize(width: x, height: 44)
+    }
+
+    // MARK: - 按钮动作
+
+    @objc private func menuTapped() { onMenuTap?() }
+
+    @objc private func searchTapped() {
+        navigationController?.pushViewController(SearchViewController(), animated: true)
+    }
+
+    @objc private func employeesUpdated() {
+        if !mentionScroll.isHidden { rebuildMentionButtons() }
+        tableView.reloadData()   // 头像可能刚到
+    }
+
+    @objc private func downloadNotice(_ note: Notification) {
+        guard view.window != nil, let text = note.object as? String else { return }
+        wbToast(text)
+    }
+
+    @objc private func keyboardWillChange(_ note: Notification) {
+        guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+              let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double
+        else { return }
+        let overlap = max(0, view.bounds.height - frame.origin.y - view.safeAreaInsets.bottom)
+        inputBottomConstraint.constant = -overlap
+        UIView.animate(withDuration: duration) {
+            self.view.layoutIfNeeded()
+        }
+        if overlap > 0 { scrollToBottom(animated: true) }
+    }
+
+    @objc private func toggleCreateTask() {
+        createTaskOn = !createTaskOn
+        taskToggleButton.setTitle(createTaskOn ? "☑ 这条派活进看板" : "☐ 这条派活进看板",
+                                  for: .normal)
+    }
+
+    @objc private func cancelQuote() {
+        quoteMessage = nil
+        quoteBar.isHidden = true
+        quoteFullHeight.isActive = false
+        quoteHeightConstraint.isActive = true
+        view.layoutIfNeeded()
+    }
+
+    @objc private func atTapped() {
+        textView.text = (textView.text ?? "") + "@"
+        textView.becomeFirstResponder()
+        textViewDidChange(textView)
+    }
+
+    @objc private func mentionPicked(_ sender: UIButton) {
+        guard let name = sender.accessibilityLabel else { return }
+        var text = textView.text ?? ""
+        // 把正在打的 @xxx 换成 @名字
+        if let atRange = text.range(of: "@", options: .backwards) {
+            text = String(text[..<atRange.lowerBound]) + "@" + name + " "
+        } else {
+            text += "@" + name + " "
+        }
+        textView.text = text
+        setMentionBarVisible(false)
+        textViewDidChange(textView)
+        textView.becomeFirstResponder()
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        placeholderLabel.isHidden = !(textView.text ?? "").isEmpty
+        // 最后一段以 @ 开头就弹选人条
+        let text = textView.text ?? ""
+        let lastToken = text.components(separatedBy: CharacterSet.whitespacesAndNewlines).last ?? ""
+        setMentionBarVisible(lastToken.hasPrefix("@"))
+    }
+
+    // MARK: - 收消息
+
+    private func loadInitial() {
+        APIClient.shared.fetchMessages(channel: channel, since: "", limit: 100) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                switch result {
+                case .success(let list):
+                    self.merge(list)
+                    self.tableView.reloadData()
+                    self.scrollToBottom(animated: false)
+                case .failure(let e):
+                    self.wbToast("拉消息失败：" + e.message)
+                }
+            }
+        }
+    }
+
+    private func startPolling() {
+        guard !pollStopped else { return }
+        pollTask = APIClient.shared.waitMessages(channel: channel, since: lastSeenId) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self, !self.pollStopped else { return }
+                switch result {
+                case .success(let list):
+                    if !list.isEmpty {
+                        let wasAtBottom = self.isNearBottom()
+                        let added = self.merge(list)
+                        if added > 0 || !list.isEmpty {
+                            self.tableView.reloadData()
+                            if wasAtBottom { self.scrollToBottom(animated: true) }
+                        }
+                    }
+                    self.startPolling()
+                case .failure(let e):
+                    if e.isCancelled { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                        self?.startPolling()
+                    }
+                }
+            }
+        }
+    }
+
+    /// 合并新消息，返回真正新增的条数。resource_update 不显示，原位换链。
+    @discardableResult
+    private func merge(_ list: [Message]) -> Int {
+        var added = 0
+        for msg in list {
+            if !msg.id.isEmpty {
+                lastSeenId = msg.id
+            }
+            if msg.kind == "resource_update" {
+                if let res = msg.resource {
+                    NotificationCenter.default.post(name: .wbResourceUpdated, object: res)
+                    for i in messages.indices where messages[i].resource?.id == res.id {
+                        messages[i].resource?.url = res.url
+                    }
+                }
+                continue
+            }
+            if let idx = messages.firstIndex(where: { $0.id == msg.id && !msg.id.isEmpty }) {
+                messages[idx] = msg   // 撤回等状态更新原位替换
+            } else {
+                messages.append(msg)
+                added += 1
+            }
+        }
+        messages.sort {
+            if $0.ts != $1.ts { return $0.ts < $1.ts }
+            return (Int64($0.id) ?? 0) < (Int64($1.id) ?? 0)
+        }
+        return added
+    }
+
+    private func isNearBottom() -> Bool {
+        let offset = tableView.contentOffset.y + tableView.bounds.height
+        return offset >= tableView.contentSize.height - 120
+    }
+
+    private func scrollToBottom(animated: Bool) {
+        guard !messages.isEmpty else { return }
+        tableView.scrollToRow(at: IndexPath(row: messages.count - 1, section: 0),
+                              at: .bottom, animated: animated)
+    }
+
+    private func quoteText(for message: Message) -> String? {
+        guard let qid = message.quoteId,
+              let quoted = messages.first(where: { $0.id == qid }) else { return nil }
+        let body: String
+        if quoted.recalled {
+            body = "这条消息撤回了"
+        } else if let res = quoted.resource {
+            switch res.mediaKind {
+            case "image": body = "[图片]"
+            case "video": body = "[视频]"
+            case "voice": body = "[语音]"
+            default: body = "[文件] " + res.name
+            }
+        } else {
+            body = quoted.text
+        }
+        return quoted.displayName + "：" + body
+    }
+
+    // MARK: - 表格
+
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        return messages.count
+    }
+
+    func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
+        let msg = messages[indexPath.row]
+        return MessageCell.height(message: msg, width: tableView.bounds.width,
+                                  quoteText: quoteText(for: msg))
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(
+            withIdentifier: MessageCell.reuseId, for: indexPath) as! MessageCell
+        let msg = messages[indexPath.row]
+        let avatarURL = EmployeeStore.shared.employee(named: msg.sender)?.avatarURL
+        cell.configure(message: msg, quoteText: quoteText(for: msg), avatarURL: avatarURL)
+        cell.onDownload = { [weak self] in
+            guard let res = msg.resource else { return }
+            DownloadManager.shared.enqueue(resource: res)
+            _ = self
+        }
+        cell.onTapResource = { [weak self] in
+            self?.openResource(of: msg)
+        }
+        cell.onTapVoice = { [weak self] in
+            self?.playVoice(message: msg)
+        }
+        return cell
+    }
+
+    private func openResource(of message: Message) {
+        guard let res = message.resource else { return }
+        switch res.mediaKind {
+        case "image", "video":
+            // 把当前聊天里所有图片/视频串起来，左右滑上下页
+            let media = messages.compactMap { $0.resource }
+                .filter { ($0.mediaKind == "image" || $0.mediaKind == "video") && !$0.url.isEmpty }
+            let index = media.firstIndex(where: { $0.id == res.id }) ?? 0
+            let viewer = MediaViewerViewController(resources: media, startIndex: index)
+            viewer.modalPresentationStyle = .fullScreen
+            present(viewer, animated: true, completion: nil)
+        default:
+            let sheet = UIAlertController(title: res.name,
+                                          message: WBFormat.size(res.size),
+                                          preferredStyle: .actionSheet)
+            sheet.addAction(UIAlertAction(title: "下载到下载列表", style: .default) { _ in
+                DownloadManager.shared.enqueue(resource: res)
+            })
+            sheet.addAction(UIAlertAction(title: "复制链接", style: .default) { _ in
+                UIPasteboard.general.string = res.url
+            })
+            sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+            if let pop = sheet.popoverPresentationController {
+                pop.sourceView = view
+                pop.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+            }
+            present(sheet, animated: true, completion: nil)
+        }
+    }
+
+    @objc private func longPressed(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        let point = gesture.location(in: tableView)
+        guard let indexPath = tableView.indexPathForRow(at: point) else { return }
+        let msg = messages[indexPath.row]
+        if msg.kind == "system" || msg.recalled { return }
+
+        let sheet = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "引用回复", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.quoteMessage = msg
+            self.quoteBarLabel.text = "引用 " + msg.displayName + "：" +
+                (msg.text.isEmpty ? "[资源]" : msg.text)
+            self.quoteBar.isHidden = false
+            self.quoteHeightConstraint.isActive = false
+            self.quoteFullHeight.isActive = true
+            self.view.layoutIfNeeded()
+            self.textView.becomeFirstResponder()
+        })
+        if !msg.text.isEmpty {
+            sheet.addAction(UIAlertAction(title: "复制文字", style: .default) { _ in
+                UIPasteboard.general.string = msg.text
+            })
+        }
+        if msg.isMine {
+            sheet.addAction(UIAlertAction(title: "撤回", style: .destructive) { [weak self] _ in
+                APIClient.shared.recallMessage(id: msg.id) { result in
+                    DispatchQueue.main.async {
+                        if case .failure(let e) = result {
+                            self?.wbAlert("撤回失败", e.message)
+                        }
+                        // 成功后服务器会通过长轮询把 recalled 状态推回来
+                    }
+                }
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = tableView
+            pop.sourceRect = CGRect(origin: point, size: CGSize(width: 1, height: 1))
+        }
+        present(sheet, animated: true, completion: nil)
+    }
+
+    // MARK: - 发文字
+
+    @objc private func sendTapped() {
+        let text = (textView.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        sendButton.isEnabled = false
+        APIClient.shared.sendMessage(
+            channel: channel, text: text, kind: "text",
+            quoteId: quoteMessage?.id,
+            createTask: isDM && createTaskOn) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.sendButton.isEnabled = true
+                switch result {
+                case .success:
+                    self.textView.text = ""
+                    self.textViewDidChange(self.textView)
+                    self.cancelQuote()
+                    if self.createTaskOn {
+                        self.toggleCreateTask()
+                        self.wbToast("发了，也进看板了")
+                    }
+                    // 自己这条等长轮询推回来显示，保证跟服务器一致
+                case .failure(let e):
+                    self.wbAlert("没发出去", e.message)
+                }
+            }
+        }
+    }
+
+    // MARK: - 发附件（图片/视频/文件）
+
+    @objc private func plusTapped() {
+        let sheet = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "发图片/视频（相册）", style: .default) { [weak self] _ in
+            self?.pickFromAlbum()
+        })
+        sheet.addAction(UIAlertAction(title: "发文件", style: .default) { [weak self] _ in
+            self?.pickFile()
+        })
+        sheet.addAction(UIAlertAction(title: "发语音", style: .default) { [weak self] _ in
+            self?.micTapped()
+        })
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = view
+            pop.sourceRect = CGRect(x: 30, y: view.bounds.height - 60, width: 1, height: 1)
+        }
+        present(sheet, animated: true, completion: nil)
+    }
+
+    private func pickFromAlbum() {
+        let picker = UIImagePickerController()
+        picker.sourceType = .photoLibrary
+        picker.mediaTypes = ["public.image", "public.movie"]
+        picker.delegate = self
+        present(picker, animated: true, completion: nil)
+    }
+
+    func imagePickerController(_ picker: UIImagePickerController,
+                               didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        picker.dismiss(animated: true, completion: nil)
+        let mediaType = info[.mediaType] as? String ?? ""
+        if mediaType == "public.movie", let url = info[.mediaURL] as? URL {
+            let name = url.lastPathComponent
+            if let data = try? Data(contentsOf: url) {
+                uploadAndSend(data: data, name: name, mime: "video/mp4", kind: "video")
+            } else {
+                wbAlert("读不到这个视频", "换一个试试")
+            }
+        } else if let image = info[.originalImage] as? UIImage,
+                  let data = image.jpegData(compressionQuality: 0.85) {
+            let name = "IMG_\(Int(Date().timeIntervalSince1970)).jpg"
+            uploadAndSend(data: data, name: name, mime: "image/jpeg", kind: "image")
+        }
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true, completion: nil)
+    }
+
+    private func pickFile() {
+        let picker = UIDocumentPickerViewController(documentTypes: ["public.item"], in: .import)
+        picker.delegate = self
+        present(picker, animated: true, completion: nil)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController,
+                        didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else { return }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else {
+            wbAlert("读不到这个文件", "换一个试试")
+            return
+        }
+        let ext = url.pathExtension.lowercased()
+        let kind: String
+        let mime: String
+        switch ext {
+        case "jpg", "jpeg": kind = "image"; mime = "image/jpeg"
+        case "png": kind = "image"; mime = "image/png"
+        case "gif": kind = "image"; mime = "image/gif"
+        case "mp4", "m4v": kind = "video"; mime = "video/mp4"
+        case "mov": kind = "video"; mime = "video/quicktime"
+        case "m4a": kind = "voice"; mime = "audio/mp4"
+        case "mp3": kind = "voice"; mime = "audio/mpeg"
+        case "pdf": kind = "file"; mime = "application/pdf"
+        case "zip": kind = "file"; mime = "application/zip"
+        default: kind = "file"; mime = "application/octet-stream"
+        }
+        uploadAndSend(data: data, name: url.lastPathComponent, mime: mime, kind: kind)
+    }
+
+    /// 先 /upload 拿 url，再建资源，再发带 resource_id 的消息
+    private func uploadAndSend(data: Data, name: String, mime: String, kind: String) {
+        if data.count > ChatViewController.maxUploadBytes {
+            wbAlert("文件太大了",
+                    "这个文件 \(WBFormat.size(Int64(data.count)))，App 里直接发只支持 25MB 以内。\n大文件让员工走各自直链发过来，或者先压缩一下。")
+            return
+        }
+        wbToast("正在上传 \(name)…")
+        APIClient.shared.upload(name: name, mime: mime, data: data) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                switch result {
+                case .failure(let e):
+                    self.wbAlert("上传失败", e.message)
+                case .success(let url):
+                    APIClient.shared.createResource(
+                        name: name, kind: kind, url: url,
+                        size: Int64(data.count), mime: mime) { [weak self] resResult in
+                        DispatchQueue.main.async {
+                            guard let self = self else { return }
+                            switch resResult {
+                            case .failure(let e):
+                                self.wbAlert("建资源失败", e.message)
+                            case .success(let resource):
+                                APIClient.shared.sendMessage(
+                                    channel: self.channel, text: "", kind: kind,
+                                    resourceId: resource.id,
+                                    quoteId: self.quoteMessage?.id,
+                                    createTask: self.isDM && self.createTaskOn) { [weak self] sendResult in
+                                    DispatchQueue.main.async {
+                                        guard let self = self else { return }
+                                        switch sendResult {
+                                        case .success:
+                                            self.cancelQuote()
+                                            if self.createTaskOn { self.toggleCreateTask() }
+                                            self.wbToast("发好了")
+                                        case .failure(let e):
+                                            self.wbAlert("消息没发出去", e.message)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 语音录制/播放
+
+    @objc private func micTapped() {
+        let session = AVAudioSession.sharedInstance()
+        session.requestRecordPermission { [weak self] granted in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if !granted {
+                    self.wbAlert("没给麦克风权限", "去 iPhone 设置里给 WorkBear 打开麦克风权限")
+                    return
+                }
+                self.startRecording()
+            }
+        }
+    }
+
+    private func startRecording() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+            try session.setActive(true)
+        } catch {
+            wbAlert("录音起不来", error.localizedDescription)
+            return
+        }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice-\(Int(Date().timeIntervalSince1970)).m4a")
+        let settings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: 16000,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue
+        ]
+        do {
+            audioRecorder = try AVAudioRecorder(url: url, settings: settings)
+            audioRecorder?.delegate = self
+            audioRecorder?.record()
+            recordFileURL = url
+        } catch {
+            wbAlert("录音起不来", error.localizedDescription)
+            return
+        }
+
+        recordSeconds = 0
+        let panel = UIView()
+        panel.backgroundColor = UIColor.black.withAlphaComponent(0.82)
+        panel.layer.cornerRadius = 16
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(panel)
+        recordPanel = panel
+
+        let label = UILabel()
+        label.text = "● 正在录音 0 秒"
+        label.textColor = .white
+        label.font = UIFont.boldSystemFont(ofSize: 17)
+        label.textAlignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        panel.addSubview(label)
+        recordLabel = label
+
+        let sendBtn = UIButton(type: .system)
+        sendBtn.setTitle("停止并发送", for: .normal)
+        sendBtn.titleLabel?.font = UIFont.boldSystemFont(ofSize: 16)
+        sendBtn.backgroundColor = WBColor.accent
+        sendBtn.setTitleColor(.white, for: .normal)
+        sendBtn.layer.cornerRadius = 10
+        sendBtn.addTarget(self, action: #selector(stopRecordingAndSend), for: .touchUpInside)
+        sendBtn.translatesAutoresizingMaskIntoConstraints = false
+        panel.addSubview(sendBtn)
+
+        let cancelBtn = UIButton(type: .system)
+        cancelBtn.setTitle("取消", for: .normal)
+        cancelBtn.setTitleColor(.white, for: .normal)
+        cancelBtn.addTarget(self, action: #selector(cancelRecording), for: .touchUpInside)
+        cancelBtn.translatesAutoresizingMaskIntoConstraints = false
+        panel.addSubview(cancelBtn)
+
+        NSLayoutConstraint.activate([
+            panel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            panel.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            panel.widthAnchor.constraint(equalToConstant: 260),
+            label.topAnchor.constraint(equalTo: panel.topAnchor, constant: 22),
+            label.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 16),
+            label.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -16),
+            sendBtn.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 20),
+            sendBtn.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 20),
+            sendBtn.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -20),
+            sendBtn.heightAnchor.constraint(equalToConstant: 44),
+            cancelBtn.topAnchor.constraint(equalTo: sendBtn.bottomAnchor, constant: 10),
+            cancelBtn.centerXAnchor.constraint(equalTo: panel.centerXAnchor),
+            cancelBtn.bottomAnchor.constraint(equalTo: panel.bottomAnchor, constant: -16)
+        ])
+
+        recordTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            self.recordSeconds += 1
+            self.recordLabel?.text = "● 正在录音 \(self.recordSeconds) 秒"
+            if self.recordSeconds >= 120 {
+                self.stopRecordingAndSend()
+            }
+        }
+    }
+
+    @objc private func stopRecordingAndSend() {
+        recordTimer?.invalidate()
+        recordTimer = nil
+        audioRecorder?.stop()
+        audioRecorder = nil
+        recordPanel?.removeFromSuperview()
+        recordPanel = nil
+        guard let url = recordFileURL, let data = try? Data(contentsOf: url), data.count > 0 else {
+            wbAlert("录音没录上", "再试一次")
+            return
+        }
+        uploadAndSend(data: data, name: url.lastPathComponent,
+                      mime: "audio/mp4", kind: "voice")
+    }
+
+    @objc private func cancelRecording() {
+        recordTimer?.invalidate()
+        recordTimer = nil
+        audioRecorder?.stop()
+        audioRecorder = nil
+        recordPanel?.removeFromSuperview()
+        recordPanel = nil
+        if let url = recordFileURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private func playVoice(message: Message) {
+        guard let res = message.resource, !res.url.isEmpty else { return }
+        if playingVoiceId == message.id, audioPlayer?.isPlaying == true {
+            audioPlayer?.stop()
+            playingVoiceId = nil
+            return
+        }
+        wbToast("正在加载语音…")
+        guard let req = ImageLoader.request(for: res.url) else { return }
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            DispatchQueue.main.async {
+                guard let self = self, let data = data else {
+                    self?.wbToast("语音加载失败，链接可能过期了")
+                    return
+                }
+                do {
+                    let session = AVAudioSession.sharedInstance()
+                    try session.setCategory(.playback, mode: .default, options: [])
+                    try session.setActive(true)
+                    self.audioPlayer = try AVAudioPlayer(data: data)
+                    self.audioPlayer?.play()
+                    self.playingVoiceId = message.id
+                } catch {
+                    self.wbToast("语音播不出来：" + error.localizedDescription)
+                }
+            }
+        }.resume()
+    }
+}

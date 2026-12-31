@@ -1,0 +1,50 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 16.4
+        run: sudo xcode-select -s /Applications/Xcode_16.4.app
+
+      - name: Build app (unsigned, iOS 14)
+        run: |
+          xcodebuild \
+            -project WorkBear.xcodeproj \
+            -scheme WorkBear \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Fake-sign with entitlements (TrollStore)
+        run: |
+          brew install ldid
+          APP="build/Build/Products/Release-iphoneos/WorkBear.app"
+          ldid -SWorkBear/WorkBear.entitlements "$APP/WorkBear"
+          ldid -e "$APP/WorkBear"
+
+      - name: Package IPA
+        run: |
+          APP="build/Build/Products/Release-iphoneos/WorkBear.app"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry WorkBear.ipa Payload
+          ls -lh WorkBear.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: WorkBear-ipa
+          path: WorkBear.ipa

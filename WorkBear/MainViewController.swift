@@ -1,0 +1,129 @@
+import UIKit
+
+/// 主界面容器：底下是群聊，左边栏抽屉盖在上面。
+/// ☰ 开边栏，点空白（遮罩）收，左滑收，左边缘右滑开。
+final class MainViewController: UIViewController {
+
+    private let groupChat = ChatViewController(channel: "group", title: "群聊", isDM: false)
+    private let sidebar = SidebarViewController()
+    private let dimView = UIView()
+    private var sidebarLeading: NSLayoutConstraint!
+    private var sidebarOpen = false
+    private let sidebarWidth: CGFloat = 300
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "群聊"
+        view.backgroundColor = WBColor.chatBackground
+
+        // 群聊是主界面本体，它的导航栏就是容器的导航栏
+        groupChat.showMenuButton = true
+        groupChat.onMenuTap = { [weak self] in self?.setSidebar(open: true) }
+        addChild(groupChat)
+        view.addSubview(groupChat.view)
+        groupChat.view.wbPin(to: view)
+        groupChat.didMove(toParent: self)
+        // 把群聊的导航按钮搬到容器上（子 VC 的 navigationItem 不显示）
+        navigationItem.leftBarButtonItem = UIBarButtonItem(
+            image: UIImage(systemName: "line.horizontal.3"),
+            style: .plain, target: self, action: #selector(menuTapped))
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            image: UIImage(systemName: "magnifyingglass"),
+            style: .plain, target: self, action: #selector(searchTapped))
+
+        dimView.backgroundColor = UIColor.black.withAlphaComponent(0.35)
+        dimView.alpha = 0
+        dimView.isHidden = true
+        dimView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(dimView)
+        dimView.wbPin(to: view)
+        dimView.addGestureRecognizer(
+            UITapGestureRecognizer(target: self, action: #selector(dimTapped)))
+
+        addChild(sidebar)
+        view.addSubview(sidebar.view)
+        sidebar.view.translatesAutoresizingMaskIntoConstraints = false
+        sidebarLeading = sidebar.view.leadingAnchor.constraint(
+            equalTo: view.leadingAnchor, constant: -sidebarWidth)
+        NSLayoutConstraint.activate([
+            sidebarLeading,
+            sidebar.view.topAnchor.constraint(equalTo: view.topAnchor),
+            sidebar.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            sidebar.view.widthAnchor.constraint(equalToConstant: sidebarWidth)
+        ])
+        sidebar.view.layer.shadowColor = UIColor.black.cgColor
+        sidebar.view.layer.shadowOpacity = 0.25
+        sidebar.view.layer.shadowRadius = 8
+        sidebar.didMove(toParent: self)
+
+        // 左滑收边栏
+        let swipeClose = UISwipeGestureRecognizer(target: self, action: #selector(swipeClosed))
+        swipeClose.direction = .left
+        sidebar.view.addGestureRecognizer(swipeClose)
+
+        // 左边缘右滑开边栏
+        let edge = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgePanned))
+        edge.edges = .left
+        view.addGestureRecognizer(edge)
+
+        sidebar.onSelectGroup = { [weak self] in
+            self?.setSidebar(open: false)
+        }
+        sidebar.onSelectEmployee = { [weak self] employee in
+            guard let self = self else { return }
+            self.setSidebar(open: false)
+            let dm = ChatViewController(channel: "dm:" + employee.name,
+                                        title: employee.name, isDM: true)
+            self.navigationController?.pushViewController(dm, animated: true)
+        }
+        sidebar.onSelectDownloads = { [weak self] in
+            self?.pushFromSidebar(DownloadsViewController())
+        }
+        sidebar.onSelectBoard = { [weak self] in
+            self?.pushFromSidebar(BoardViewController())
+        }
+        sidebar.onSelectRules = { [weak self] in
+            self?.pushFromSidebar(RulesViewController())
+        }
+        sidebar.onSelectSettings = { [weak self] in
+            self?.pushFromSidebar(SettingsViewController())
+        }
+
+        EmployeeStore.shared.start()
+        _ = DownloadManager.shared   // 提前建好下载队列，接上后台任务
+    }
+
+    private func pushFromSidebar(_ vc: UIViewController) {
+        setSidebar(open: false)
+        navigationController?.pushViewController(vc, animated: true)
+    }
+
+    @objc private func menuTapped() { setSidebar(open: !sidebarOpen) }
+    @objc private func dimTapped() { setSidebar(open: false) }
+    @objc private func swipeClosed() { setSidebar(open: false) }
+
+    @objc private func edgePanned(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        if gesture.state == .ended || gesture.state == .recognized {
+            setSidebar(open: true)
+        }
+    }
+
+    func setSidebar(open: Bool) {
+        sidebarOpen = open
+        if open {
+            EmployeeStore.shared.refresh()
+            dimView.isHidden = false
+        }
+        sidebarLeading.constant = open ? 0 : -sidebarWidth
+        UIView.animate(withDuration: 0.28, animations: {
+            self.view.layoutIfNeeded()
+            self.dimView.alpha = open ? 1 : 0
+        }) { _ in
+            if !open { self.dimView.isHidden = true }
+        }
+    }
+
+    @objc private func searchTapped() {
+        navigationController?.pushViewController(SearchViewController(), animated: true)
+    }
+}

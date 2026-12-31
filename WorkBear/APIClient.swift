@@ -1,0 +1,421 @@
+import Foundation
+
+/// 服务器接口。契约见 README。base 地址和 token 存 UserDefaults，密码不存。
+final class APIClient {
+    static let shared = APIClient()
+
+    static let defaultBase = "https://workbear.dpdns.org"
+
+    private let defaults = UserDefaults.standard
+    private let session: URLSession
+
+    private init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 45      // 长轮询 wait 要留够
+        cfg.timeoutIntervalForResource = 120
+        cfg.waitsForConnectivity = false
+        session = URLSession(configuration: cfg)
+    }
+
+    var baseURLString: String {
+        get {
+            let s = defaults.string(forKey: "wb.base") ?? APIClient.defaultBase
+            return s.hasSuffix("/") ? String(s.dropLast()) : s
+        }
+        set { defaults.set(newValue, forKey: "wb.base") }
+    }
+
+    var token: String? {
+        get { return defaults.string(forKey: "wb.token") }
+        set {
+            if let t = newValue {
+                defaults.set(t, forKey: "wb.token")
+            } else {
+                defaults.removeObject(forKey: "wb.token")
+            }
+        }
+    }
+
+    var isLoggedIn: Bool {
+        return !(token ?? "").isEmpty
+    }
+
+    /// 设置里的「启用登录密码」开关，默认关。
+    /// 关：打开 App 用已存 token 直接进（没 token 时仍需首次登录一次）。
+    /// 开：每次启动先输密码。
+    var requirePassword: Bool {
+        get { return defaults.bool(forKey: "wb.requirePassword") }
+        set { defaults.set(newValue, forKey: "wb.requirePassword") }
+    }
+
+    // MARK: - 底层请求
+
+    enum APIError: Error {
+        case badURL
+        case http(Int, String)
+        case empty
+        case decode
+
+        var isCancelled: Bool {
+            if case .http(let code, _) = self { return code == -999 }
+            return false
+        }
+
+        var message: String {
+            switch self {
+            case .badURL: return "服务器地址不对，检查一下设置里的地址"
+            case .http(let code, let body):
+                if code == 401 { return "登录失效了，重新输密码登录" }
+                return "服务器返回 \(code)\(body.isEmpty ? "" : "：" + body)"
+            case .empty: return "服务器没返回东西"
+            case .decode: return "服务器返回的数据看不懂"
+            }
+        }
+    }
+
+    private func makeRequest(path: String, method: String,
+                             query: [String: String] = [:],
+                             body: [String: Any]? = nil,
+                             withToken: Bool = true) -> URLRequest? {
+        guard var comps = URLComponents(string: baseURLString + path) else { return nil }
+        if !query.isEmpty {
+            comps.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
+        }
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if withToken, let t = token, !t.isEmpty {
+            req.setValue(t, forHTTPHeaderField: "X-Token")
+        }
+        if let body = body {
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body, options: [])
+        }
+        return req
+    }
+
+    @discardableResult
+    private func raw(path: String, method: String = "GET",
+                     query: [String: String] = [:],
+                     body: [String: Any]? = nil,
+                     withToken: Bool = true,
+                     completion: @escaping (Result<Data, APIError>) -> Void) -> URLSessionDataTask? {
+        guard let req = makeRequest(path: path, method: method, query: query,
+                                    body: body, withToken: withToken) else {
+            completion(.failure(.badURL))
+            return nil
+        }
+        let task = session.dataTask(with: req) { data, response, error in
+            if let error = error {
+                let ns = error as NSError
+                if ns.code == NSURLErrorCancelled {
+                    completion(.failure(.http(-999, "cancelled")))
+                } else {
+                    completion(.failure(.http(ns.code, error.localizedDescription)))
+                }
+                return
+            }
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let data = data ?? Data()
+            if code == 401 && withToken && self.isLoggedIn {
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .wbUnauthorized, object: nil)
+                }
+            }
+            if code < 200 || code >= 300 {
+                let text = String(data: data, encoding: .utf8) ?? ""
+                completion(.failure(.http(code, String(text.prefix(200)))))
+                return
+            }
+            completion(.success(data))
+        }
+        task.resume()
+        return task
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, from data: Data) -> T? {
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    // MARK: - 登录
+
+    func login(password: String, completion: @escaping (Result<Void, APIError>) -> Void) {
+        raw(path: "/api/app/login", method: "POST",
+            body: ["password": password], withToken: false) { result in
+            switch result {
+            case .failure(let e):
+                completion(.failure(e))
+            case .success(let data):
+                if let r = self.decode(LoginResponse.self, from: data), r.ok,
+                   let t = r.token, !t.isEmpty {
+                    self.token = t
+                    completion(.success(()))
+                } else {
+                    completion(.failure(.http(401, "密码不对")))
+                }
+            }
+        }
+    }
+
+    func logout() {
+        token = nil
+    }
+
+    // MARK: - 员工
+
+    func fetchEmployees(completion: @escaping (Result<[Employee], APIError>) -> Void) {
+        raw(path: "/api/employees") { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success(let data):
+                if let r = self.decode(EmployeesResponse.self, from: data) {
+                    completion(.success(r.employees))
+                } else if let arr = self.decode([Employee].self, from: data) {
+                    completion(.success(arr))
+                } else {
+                    completion(.failure(.decode))
+                }
+            }
+        }
+    }
+
+    // MARK: - 消息
+
+    func fetchMessages(channel: String, since: String, limit: Int = 100,
+                       completion: @escaping (Result<[Message], APIError>) -> Void) {
+        var q: [String: String] = ["channel": channel, "limit": String(limit)]
+        if !since.isEmpty { q["since"] = since }
+        raw(path: "/api/messages", query: q) { result in
+            completion(self.parseMessages(result))
+        }
+    }
+
+    /// 长轮询。返回 task 以便页面销毁时取消。
+    @discardableResult
+    func waitMessages(channel: String, since: String,
+                      completion: @escaping (Result<[Message], APIError>) -> Void) -> URLSessionDataTask? {
+        var q: [String: String] = ["channel": channel]
+        if !since.isEmpty { q["since"] = since }
+        return raw(path: "/api/messages/wait", query: q) { result in
+            completion(self.parseMessages(result))
+        }
+    }
+
+    private func parseMessages(_ result: Result<Data, APIError>) -> Result<[Message], APIError> {
+        switch result {
+        case .failure(let e): return .failure(e)
+        case .success(let data):
+            if let r = decode(MessagesResponse.self, from: data) {
+                return .success(r.messages)
+            }
+            if let arr = decode([Message].self, from: data) {
+                return .success(arr)
+            }
+            return .failure(.decode)
+        }
+    }
+
+    func sendMessage(channel: String, text: String, kind: String = "text",
+                     resourceId: String? = nil, quoteId: String? = nil,
+                     createTask: Bool = false,
+                     completion: @escaping (Result<Void, APIError>) -> Void) {
+        var body: [String: Any] = ["channel": channel, "text": text, "kind": kind]
+        if let rid = resourceId { body["resource_id"] = rid }
+        if let qid = quoteId { body["quote_id"] = qid }
+        if createTask { body["create_task"] = true }
+        raw(path: "/api/messages", method: "POST", body: body) { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success: completion(.success(()))
+            }
+        }
+    }
+
+    func recallMessage(id: String, completion: @escaping (Result<Void, APIError>) -> Void) {
+        raw(path: "/api/messages/recall", method: "POST", body: ["id": id]) { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success: completion(.success(()))
+            }
+        }
+    }
+
+    func search(query: String, completion: @escaping (Result<[Message], APIError>) -> Void) {
+        raw(path: "/api/search", query: ["q": query]) { result in
+            completion(self.parseMessages(result))
+        }
+    }
+
+    // MARK: - 看板
+
+    func fetchBoard(completion: @escaping (Result<[BoardTask], APIError>) -> Void) {
+        raw(path: "/api/board") { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success(let data):
+                if let r = self.decode(BoardResponse.self, from: data) {
+                    completion(.success(r.tasks))
+                } else if let arr = self.decode([BoardTask].self, from: data) {
+                    completion(.success(arr))
+                } else {
+                    completion(.failure(.decode))
+                }
+            }
+        }
+    }
+
+    func createBoardTask(title: String, detail: String, assignee: String,
+                         completion: @escaping (Result<Void, APIError>) -> Void) {
+        raw(path: "/api/board", method: "POST",
+            body: ["title": title, "detail": detail, "assignee": assignee]) { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success: completion(.success(()))
+            }
+        }
+    }
+
+    func updateBoardTask(id: String, status: String,
+                         completion: @escaping (Result<Void, APIError>) -> Void) {
+        raw(path: "/api/board/update", method: "POST",
+            body: ["id": id, "status": status]) { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success: completion(.success(()))
+            }
+        }
+    }
+
+    // MARK: - 规则
+
+    func fetchRules(completion: @escaping (Result<[RuleItem], APIError>) -> Void) {
+        raw(path: "/api/rules") { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success(let data):
+                if let r = self.decode(RulesResponse.self, from: data) {
+                    completion(.success(r.rules))
+                } else if let arr = self.decode([RuleItem].self, from: data) {
+                    completion(.success(arr))
+                } else {
+                    completion(.failure(.decode))
+                }
+            }
+        }
+    }
+
+    func addRule(text: String, completion: @escaping (Result<Void, APIError>) -> Void) {
+        raw(path: "/api/rules", method: "POST", body: ["text": text]) { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success: completion(.success(()))
+            }
+        }
+    }
+
+    // MARK: - 资源 / 上传 / 导出
+
+    func createResource(name: String, kind: String, url: String, size: Int64, mime: String,
+                        completion: @escaping (Result<WBResource, APIError>) -> Void) {
+        let body: [String: Any] = ["name": name, "kind": kind, "url": url,
+                                   "size": size, "mime": mime]
+        raw(path: "/api/resources", method: "POST", body: body) { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success(let data):
+                if let r = self.decode(ResourceCreateResponse.self, from: data),
+                   let res = r.resource, !res.id.isEmpty {
+                    completion(.success(res))
+                } else if let r = self.decode(ResourceCreateResponse.self, from: data),
+                          let rid = r.id, !rid.isEmpty {
+                    var res = WBResource()
+                    res.id = rid
+                    res.name = name
+                    res.kind = kind
+                    res.url = url
+                    res.size = size
+                    res.mime = mime
+                    completion(.success(res))
+                } else {
+                    completion(.failure(.decode))
+                }
+            }
+        }
+    }
+
+    /// 直链过期时喊员工换新链接。服务器之后会发 kind=resource_update 的消息回来。
+    func refreshResource(id: String, completion: @escaping (Result<Void, APIError>) -> Void) {
+        raw(path: "/api/resources/refresh", method: "POST", body: ["id": id]) { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success: completion(.success(()))
+            }
+        }
+    }
+
+    /// 小文件上传（旧接口 base64）。大文件别走这个，走员工直链。
+    func upload(name: String, mime: String, data: Data,
+                completion: @escaping (Result<String, APIError>) -> Void) {
+        let body: [String: Any] = ["name": name, "mime": mime,
+                                   "data_base64": data.base64EncodedString()]
+        raw(path: "/upload", method: "POST", body: body) { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success(let d):
+                if let r = self.decode(UploadResponse.self, from: d),
+                   let url = r.url, !url.isEmpty {
+                    completion(.success(url))
+                } else {
+                    completion(.failure(.decode))
+                }
+            }
+        }
+    }
+
+    func exportAll(completion: @escaping (Result<Data, APIError>) -> Void) {
+        raw(path: "/api/export") { result in
+            completion(result)
+        }
+    }
+}
+
+// MARK: - 员工状态缓存（边栏/@人/派活共用，定时刷新忙闲颜色）
+
+final class EmployeeStore {
+    static let shared = EmployeeStore()
+
+    private(set) var employees: [Employee] = []
+    private var timer: Timer?
+
+    private init() {}
+
+    func start() {
+        refresh()
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        employees = []
+    }
+
+    func refresh() {
+        guard APIClient.shared.isLoggedIn else { return }
+        APIClient.shared.fetchEmployees { result in
+            DispatchQueue.main.async {
+                if case .success(let list) = result {
+                    self.employees = list
+                    NotificationCenter.default.post(name: .wbEmployeesUpdated, object: nil)
+                }
+            }
+        }
+    }
+
+    func employee(named name: String) -> Employee? {
+        return employees.first { $0.name == name }
+    }
+}

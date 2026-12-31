@@ -1,0 +1,462 @@
+import UIKit
+import Photos
+
+/// 一条下载记录。持久化到 Documents/downloads.json，App 重开还在。
+struct DownloadItem: Codable {
+    var id: String              // 本地 id（UUID）
+    var resourceId: String      // 服务器资源 id，换链靠它
+    var name: String
+    var kind: String            // image / video / file / voice
+    var url: String             // 当前直链（换新后原位更新）
+    var mime: String
+    var size: Int64
+    var state: String           // queued / downloading / paused / waiting / failed / done
+    var progress: Double        // 0-1
+    var localFileName: String?  // 下完的文件名（Documents/Downloads/ 下）
+    var errorText: String?
+    var createdTs: Double
+
+    var stateText: String {
+        switch state {
+        case "queued": return "排队中"
+        case "downloading": return "下载中 \(Int(progress * 100))%"
+        case "paused": return "已暂停 \(Int(progress * 100))%"
+        case "waiting": return "链接过期了，已喊员工换新，等新链接…"
+        case "failed": return "下载失败" + (errorText.map { "：" + $0 } ?? "")
+        case "done": return "下完了"
+        default: return state
+        }
+    }
+}
+
+/// 下载队列：一次只下 1 个（排队），支持暂停（resumeData）/继续/删除。
+/// 失败或链接过期自动调 /api/resources/refresh，等 resource_update 消息回来原位换链重试。
+final class DownloadManager: NSObject {
+    static let shared = DownloadManager()
+
+    private(set) var items: [DownloadItem] = []
+
+    private var session: URLSession!
+    private var activeTask: URLSessionDownloadTask?
+    private var activeItemId: String?
+
+    private var documentsDir: URL {
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+    private var downloadsDir: URL {
+        let dir = documentsDir.appendingPathComponent("Downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                 attributes: nil)
+        return dir
+    }
+    private var storeFile: URL {
+        return documentsDir.appendingPathComponent("downloads.json")
+    }
+
+    private override init() {
+        super.init()
+        let cfg = URLSessionConfiguration.background(withIdentifier: "com.workbear.app.downloads")
+        cfg.sessionSendsLaunchEvents = true
+        cfg.isDiscretionary = false
+        session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        loadItems()
+        // App 被杀时正在下的，后台 session 还在跑，重新接上
+        session.getAllTasks { tasks in
+            DispatchQueue.main.async {
+                for task in tasks {
+                    if let dt = task as? URLSessionDownloadTask,
+                       let itemId = dt.taskDescription,
+                       self.items.contains(where: { $0.id == itemId && $0.state == "downloading" }) {
+                        self.activeTask = dt
+                        self.activeItemId = itemId
+                    }
+                }
+                // 标着 downloading 但没任务的，退回排队
+                var changed = false
+                for i in self.items.indices
+                where self.items[i].state == "downloading" && self.items[i].id != self.activeItemId {
+                    self.items[i].state = "queued"
+                    changed = true
+                }
+                if changed { self.saveAndNotify() }
+                self.pumpQueue()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(resourceUpdated(_:)),
+            name: .wbResourceUpdated, object: nil)
+    }
+
+    // MARK: - 对外接口
+
+    /// 点下载按钮时调。已经下完/正在下的不重复加。
+    func enqueue(resource: WBResource) {
+        DispatchQueue.main.async {
+            if let existing = self.items.first(where: { $0.resourceId == resource.id && !$0.resourceId.isEmpty }) {
+                if existing.state == "done" {
+                    self.notice("「\(existing.name)」已经下完了，在下载列表里")
+                    return
+                }
+                if existing.state == "downloading" || existing.state == "queued" {
+                    self.notice("「\(existing.name)」已经在下载列表里排着了")
+                    return
+                }
+                // 失败/暂停/等换链的：更新链接重新排队
+                if let idx = self.items.firstIndex(where: { $0.id == existing.id }) {
+                    if !resource.url.isEmpty { self.items[idx].url = resource.url }
+                    self.items[idx].state = "queued"
+                    self.items[idx].errorText = nil
+                    self.saveAndNotify()
+                    self.pumpQueue()
+                    self.notice("已加入下载列表")
+                    return
+                }
+            }
+            let item = DownloadItem(
+                id: UUID().uuidString,
+                resourceId: resource.id,
+                name: resource.name.isEmpty ? "未命名文件" : resource.name,
+                kind: resource.mediaKind,
+                url: resource.url,
+                mime: resource.mime ?? "",
+                size: resource.size,
+                state: "queued",
+                progress: 0,
+                localFileName: nil,
+                errorText: nil,
+                createdTs: Date().timeIntervalSince1970)
+            self.items.insert(item, at: 0)
+            self.saveAndNotify()
+            self.pumpQueue()
+            self.notice("已加入下载列表，排队下载")
+        }
+    }
+
+    func pause(itemId: String) {
+        DispatchQueue.main.async {
+            guard let idx = self.items.firstIndex(where: { $0.id == itemId }) else { return }
+            if self.activeItemId == itemId, let task = self.activeTask {
+                task.cancel { resumeData in
+                    DispatchQueue.main.async {
+                        if let data = resumeData {
+                            try? data.write(to: self.resumeDataURL(itemId: itemId))
+                        }
+                        self.activeTask = nil
+                        self.activeItemId = nil
+                        if let i = self.items.firstIndex(where: { $0.id == itemId }),
+                           self.items[i].state == "downloading" {
+                            self.items[i].state = "paused"
+                        }
+                        self.saveAndNotify()
+                        self.pumpQueue()
+                    }
+                }
+            } else if self.items[idx].state == "queued" {
+                self.items[idx].state = "paused"
+                self.saveAndNotify()
+            }
+        }
+    }
+
+    func resume(itemId: String) {
+        DispatchQueue.main.async {
+            guard let idx = self.items.firstIndex(where: { $0.id == itemId }) else { return }
+            if self.items[idx].state == "paused" || self.items[idx].state == "failed"
+                || self.items[idx].state == "waiting" {
+                self.items[idx].state = "queued"
+                self.items[idx].errorText = nil
+                self.saveAndNotify()
+                self.pumpQueue()
+            }
+        }
+    }
+
+    func remove(itemId: String) {
+        DispatchQueue.main.async {
+            if self.activeItemId == itemId {
+                self.activeTask?.cancel()
+                self.activeTask = nil
+                self.activeItemId = nil
+            }
+            if let item = self.items.first(where: { $0.id == itemId }),
+               let fileName = item.localFileName {
+                try? FileManager.default.removeItem(
+                    at: self.downloadsDir.appendingPathComponent(fileName))
+            }
+            try? FileManager.default.removeItem(at: self.resumeDataURL(itemId: itemId))
+            self.items.removeAll { $0.id == itemId }
+            self.saveAndNotify()
+            self.pumpQueue()
+        }
+    }
+
+    func localURL(for item: DownloadItem) -> URL? {
+        guard let fileName = item.localFileName else { return nil }
+        let url = downloadsDir.appendingPathComponent(fileName)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// 下完的图片/视频存相册
+    func saveToAlbum(item: DownloadItem, completion: @escaping (Bool, String) -> Void) {
+        guard let url = localURL(for: item) else {
+            completion(false, "文件不在了，重新下载吧")
+            return
+        }
+        PHPhotoLibrary.requestAuthorization { status in
+            DispatchQueue.main.async {
+                guard status == .authorized || status == .limited else {
+                    completion(false, "没给相册权限，去设置里打开相册权限")
+                    return
+                }
+                PHPhotoLibrary.shared().performChanges({
+                    if item.kind == "video" {
+                        PHAssetCreationRequest.creationRequestForAssetFromVideo(atFileURL: url)
+                    } else {
+                        PHAssetCreationRequest.creationRequestForAssetFromImage(atFileURL: url)
+                    }
+                }) { ok, error in
+                    DispatchQueue.main.async {
+                        completion(ok, ok ? "已存到相册" : "存相册失败：\(error?.localizedDescription ?? "")")
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 队列
+
+    private func pumpQueue() {
+        guard activeTask == nil else { return }
+        // 排队顺序：先加的先下（items 是新在前，所以从尾巴找）
+        guard let idx = items.lastIndex(where: { $0.state == "queued" }) else { return }
+        startDownload(index: idx)
+    }
+
+    private func startDownload(index: Int) {
+        var item = items[index]
+        guard let req = ImageLoader.request(for: item.url) else {
+            item.state = "failed"
+            item.errorText = "链接不对"
+            items[index] = item
+            saveAndNotify()
+            requestRefresh(item: item)
+            pumpQueue()
+            return
+        }
+        item.state = "downloading"
+        item.errorText = nil
+        items[index] = item
+
+        let task: URLSessionDownloadTask
+        if let resumeData = try? Data(contentsOf: resumeDataURL(itemId: item.id)),
+           !resumeData.isEmpty {
+            task = session.downloadTask(withResumeData: resumeData)
+        } else {
+            task = session.downloadTask(with: req)
+        }
+        task.taskDescription = item.id
+        activeTask = task
+        activeItemId = item.id
+        saveAndNotify()
+        task.resume()
+    }
+
+    private func resumeDataURL(itemId: String) -> URL {
+        return downloadsDir.appendingPathComponent(itemId + ".resume")
+    }
+
+    // MARK: - 链接过期换新
+
+    private func requestRefresh(item: DownloadItem) {
+        guard !item.resourceId.isEmpty else { return }
+        if let idx = items.firstIndex(where: { $0.id == item.id }) {
+            items[idx].state = "waiting"
+            saveAndNotify()
+        }
+        notice("「\(item.name)」链接过期了，已喊员工换新链接，等一下")
+        APIClient.shared.refreshResource(id: item.resourceId) { result in
+            DispatchQueue.main.async {
+                if case .failure = result {
+                    if let idx = self.items.firstIndex(where: { $0.id == item.id }),
+                       self.items[idx].state == "waiting" {
+                        self.items[idx].state = "failed"
+                        self.items[idx].errorText = "喊员工换链没喊成，点继续重试"
+                        self.saveAndNotify()
+                    }
+                }
+            }
+        }
+    }
+
+    /// 收到 kind=resource_update 消息：原位更新链接，自动重试
+    @objc private func resourceUpdated(_ note: Notification) {
+        guard let resource = note.object as? WBResource, !resource.id.isEmpty else { return }
+        DispatchQueue.main.async {
+            var changed = false
+            for i in self.items.indices where self.items[i].resourceId == resource.id {
+                if !resource.url.isEmpty {
+                    self.items[i].url = resource.url
+                }
+                if self.items[i].state == "waiting" || self.items[i].state == "failed" {
+                    self.items[i].state = "queued"
+                    self.items[i].errorText = nil
+                    self.items[i].progress = 0
+                    try? FileManager.default.removeItem(
+                        at: self.resumeDataURL(itemId: self.items[i].id))
+                    changed = true
+                }
+            }
+            if changed {
+                self.saveAndNotify()
+                self.notice("员工换了新链接，继续下载")
+                self.pumpQueue()
+            }
+        }
+    }
+
+    // MARK: - 持久化
+
+    private func loadItems() {
+        if let data = try? Data(contentsOf: storeFile),
+           let list = try? JSONDecoder().decode([DownloadItem].self, from: data) {
+            items = list
+        }
+    }
+
+    private func saveAndNotify() {
+        if let data = try? JSONEncoder().encode(items) {
+            try? data.write(to: storeFile)
+        }
+        NotificationCenter.default.post(name: .wbDownloadsChanged, object: nil)
+    }
+
+    private func notice(_ text: String) {
+        NotificationCenter.default.post(name: .wbDownloadNotice, object: text)
+    }
+}
+
+// MARK: - URLSessionDownloadDelegate
+
+extension DownloadManager: URLSessionDownloadDelegate {
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        guard let itemId = downloadTask.taskDescription else { return }
+        let progress: Double
+        if totalBytesExpectedToWrite > 0 {
+            progress = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+        } else {
+            progress = 0
+        }
+        DispatchQueue.main.async {
+            if let idx = self.items.firstIndex(where: { $0.id == itemId }) {
+                // 进度变化不大就不刷，省电
+                if abs(self.items[idx].progress - progress) > 0.01 || progress >= 1 {
+                    self.items[idx].progress = progress
+                    if self.items[idx].size <= 0 && totalBytesExpectedToWrite > 0 {
+                        self.items[idx].size = totalBytesExpectedToWrite
+                    }
+                    self.saveAndNotify()
+                }
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        guard let itemId = downloadTask.taskDescription else { return }
+        let code = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        // 先把临时文件挪出来（这个回调返回后系统就删了）
+        let tmpCopy = downloadsDir.appendingPathComponent(itemId + ".tmp")
+        try? FileManager.default.removeItem(at: tmpCopy)
+        do {
+            try FileManager.default.moveItem(at: location, to: tmpCopy)
+        } catch {
+            DispatchQueue.main.async {
+                self.finishWithFailure(itemId: itemId, errorText: "保存文件失败")
+            }
+            return
+        }
+        DispatchQueue.main.async {
+            guard let idx = self.items.firstIndex(where: { $0.id == itemId }) else {
+                try? FileManager.default.removeItem(at: tmpCopy)
+                return
+            }
+            if code < 200 || code >= 300 {
+                try? FileManager.default.removeItem(at: tmpCopy)
+                self.finishWithFailure(itemId: itemId,
+                                       errorText: "链接过期（服务器返回 \(code)）")
+                return
+            }
+            let safeName = self.items[idx].name
+                .replacingOccurrences(of: "/", with: "_")
+            let fileName = itemId + "-" + safeName
+            let dest = self.downloadsDir.appendingPathComponent(fileName)
+            try? FileManager.default.removeItem(at: dest)
+            do {
+                try FileManager.default.moveItem(at: tmpCopy, to: dest)
+            } catch {
+                self.finishWithFailure(itemId: itemId, errorText: "保存文件失败")
+                return
+            }
+            self.items[idx].state = "done"
+            self.items[idx].progress = 1
+            self.items[idx].localFileName = fileName
+            self.items[idx].errorText = nil
+            if self.activeItemId == itemId {
+                self.activeTask = nil
+                self.activeItemId = nil
+            }
+            try? FileManager.default.removeItem(at: self.resumeDataURL(itemId: itemId))
+            self.saveAndNotify()
+            self.notice("「\(self.items[idx].name)」下完了")
+            self.pumpQueue()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        guard let itemId = task.taskDescription else { return }
+        guard let error = error else { return }   // 成功在 didFinishDownloadingTo 处理
+        let ns = error as NSError
+        if ns.code == NSURLErrorCancelled {
+            return   // 暂停/删除主动取消的，pause() 里已经处理了
+        }
+        // 系统给了 resumeData 就存下来，下次续传
+        if let data = ns.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
+            try? data.write(to: resumeDataURL(itemId: itemId))
+        }
+        DispatchQueue.main.async {
+            self.finishWithFailure(itemId: itemId,
+                                   errorText: error.localizedDescription)
+        }
+    }
+
+    private func finishWithFailure(itemId: String, errorText: String) {
+        if activeItemId == itemId {
+            activeTask = nil
+            activeItemId = nil
+        }
+        guard let idx = items.firstIndex(where: { $0.id == itemId }) else {
+            pumpQueue()
+            return
+        }
+        // 失败先喊员工换链（直链过期是最常见原因），等 resource_update 回来自动重试
+        items[idx].errorText = errorText
+        let item = items[idx]
+        saveAndNotify()
+        requestRefresh(item: item)
+        pumpQueue()
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        DispatchQueue.main.async {
+            if let handler = (UIApplication.shared.delegate as? AppDelegate)?
+                .backgroundSessionCompletionHandler {
+                handler()
+                (UIApplication.shared.delegate as? AppDelegate)?
+                    .backgroundSessionCompletionHandler = nil
+            }
+        }
+    }
+}

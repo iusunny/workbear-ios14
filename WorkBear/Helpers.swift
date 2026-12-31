@@ -1,0 +1,112 @@
+import UIKit
+
+extension Notification.Name {
+    static let wbEmployeesUpdated = Notification.Name("wb.employeesUpdated")
+    static let wbDownloadsChanged = Notification.Name("wb.downloadsChanged")
+    static let wbDownloadNotice = Notification.Name("wb.downloadNotice")
+    static let wbResourceUpdated = Notification.Name("wb.resourceUpdated")
+    static let wbUnauthorized = Notification.Name("wb.unauthorized")
+    static let wbLoggedOut = Notification.Name("wb.loggedOut")
+}
+
+enum WBColor {
+    static let accent = UIColor(red: 0.13, green: 0.55, blue: 0.35, alpha: 1)   // 绿色主色
+    static let bubbleMine = UIColor(red: 0.58, green: 0.85, blue: 0.58, alpha: 1)
+    static let bubbleOther = UIColor.white
+    static let chatBackground = UIColor(red: 0.93, green: 0.93, blue: 0.93, alpha: 1)
+    static let online = UIColor(red: 0.16, green: 0.75, blue: 0.30, alpha: 1)
+    static let busy = UIColor(red: 0.95, green: 0.55, blue: 0.10, alpha: 1)
+    static let offline = UIColor(red: 0.70, green: 0.70, blue: 0.70, alpha: 1)
+    static let danger = UIColor(red: 0.85, green: 0.20, blue: 0.20, alpha: 1)
+}
+
+enum WBFormat {
+    static func time(_ ts: Double) -> String {
+        if ts <= 0 { return "" }
+        let date = Date(timeIntervalSince1970: ts > 10_000_000_000 ? ts / 1000.0 : ts)
+        let cal = Calendar.current
+        let f = DateFormatter()
+        if cal.isDateInToday(date) {
+            f.dateFormat = "HH:mm"
+        } else if cal.isDateInYesterday(date) {
+            f.dateFormat = "昨天 HH:mm"
+        } else {
+            f.dateFormat = "MM-dd HH:mm"
+        }
+        return f.string(from: date)
+    }
+
+    static func size(_ bytes: Int64) -> String {
+        if bytes <= 0 { return "" }
+        let units = ["B", "KB", "MB", "GB"]
+        var v = Double(bytes)
+        var i = 0
+        while v >= 1024 && i < units.count - 1 {
+            v /= 1024
+            i += 1
+        }
+        if i == 0 { return "\(bytes) B" }
+        return String(format: "%.1f %@", v, units[i])
+    }
+}
+
+extension UIViewController {
+    func wbAlert(_ title: String, _ message: String) {
+        let a = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        a.addAction(UIAlertAction(title: "知道了", style: .default, handler: nil))
+        present(a, animated: true, completion: nil)
+    }
+
+    /// 顶部飘一条小提示，2 秒自动消失
+    func wbToast(_ text: String) {
+        let label = UILabel()
+        label.text = text
+        label.font = UIFont.systemFont(ofSize: 14)
+        label.textColor = .white
+        label.backgroundColor = UIColor.black.withAlphaComponent(0.75)
+        label.textAlignment = .center
+        label.numberOfLines = 0
+        label.layer.cornerRadius = 8
+        label.layer.masksToBounds = true
+        let w = view.bounds.width - 60
+        let h = max(36, text.boundingRect(with: CGSize(width: w - 24, height: 200),
+                                           options: [.usesLineFragmentOrigin],
+                                           attributes: [.font: label.font!], context: nil).height + 18)
+        label.frame = CGRect(x: 30, y: view.safeAreaInsets.top + 56, width: w, height: h)
+        view.addSubview(label)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+            UIView.animate(withDuration: 0.3, animations: { label.alpha = 0 }) { _ in
+                label.removeFromSuperview()
+            }
+        }
+    }
+}
+
+extension UIView {
+    func wbPin(to other: UIView, insets: UIEdgeInsets = .zero) {
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            topAnchor.constraint(equalTo: other.topAnchor, constant: insets.top),
+            leadingAnchor.constraint(equalTo: other.leadingAnchor, constant: insets.left),
+            trailingAnchor.constraint(equalTo: other.trailingAnchor, constant: -insets.right),
+            bottomAnchor.constraint(equalTo: other.bottomAnchor, constant: -insets.bottom)
+        ])
+    }
+}
+
+/// 头像占位：没头像图时显示名字第一个字
+func wbAvatarPlaceholder(name: String, size: CGFloat) -> UIImage {
+    let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size))
+    return renderer.image { ctx in
+        WBColor.accent.withAlphaComponent(0.75).setFill()
+        ctx.fill(CGRect(x: 0, y: 0, width: size, height: size))
+        let text = String(name.prefix(1))
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.boldSystemFont(ofSize: size * 0.45),
+            .foregroundColor: UIColor.white
+        ]
+        let ts = text.size(withAttributes: attrs)
+        text.draw(at: CGPoint(x: (size - ts.width) / 2, y: (size - ts.height) / 2),
+                  withAttributes: attrs)
+    }
+}
