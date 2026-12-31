@@ -163,17 +163,47 @@ final class APIClient {
 
     // MARK: - 员工
 
-    func fetchEmployees(completion: @escaping (Result<[Employee], APIError>) -> Void) {
+    func fetchEmployees(completion: @escaping (Result<([Employee], String?), APIError>) -> Void) {
         raw(path: "/api/employees") { result in
             switch result {
             case .failure(let e): completion(.failure(e))
             case .success(let data):
                 if let r = self.decode(EmployeesResponse.self, from: data) {
-                    completion(.success(r.employees))
+                    completion(.success((r.employees, r.ownerAvatarURL)))
                 } else if let arr = self.decode([Employee].self, from: data) {
-                    completion(.success(arr))
+                    completion(.success((arr, nil)))
                 } else {
                     completion(.failure(.decode))
+                }
+            }
+        }
+    }
+
+    /// 改头像（老板用）：name 是员工名，改自己传 "owner"。url 传空字符串恢复默认字头像。
+    func setAvatar(name: String, url: String,
+                   completion: @escaping (Result<Void, APIError>) -> Void) {
+        raw(path: "/api/employees/avatar", method: "POST",
+            body: ["name": name, "avatar_url": url]) { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success: completion(.success(()))
+            }
+        }
+    }
+
+    /// 选图改头像一条龙：压缩上传拿 url，再存服务器
+    func uploadAvatar(name: String, imageData: Data,
+                      completion: @escaping (Result<String, APIError>) -> Void) {
+        upload(name: "avatar-\(Int(Date().timeIntervalSince1970)).jpg",
+               mime: "image/jpeg", data: imageData) { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success(let url):
+                self.setAvatar(name: name, url: url) { r in
+                    switch r {
+                    case .failure(let e): completion(.failure(e))
+                    case .success: completion(.success(url))
+                    }
                 }
             }
         }
@@ -385,6 +415,7 @@ final class EmployeeStore {
     static let shared = EmployeeStore()
 
     private(set) var employees: [Employee] = []
+    private(set) var ownerAvatarURL: String? = nil
     private var timer: Timer?
 
     private init() {}
@@ -407,8 +438,9 @@ final class EmployeeStore {
         guard APIClient.shared.isLoggedIn else { return }
         APIClient.shared.fetchEmployees { result in
             DispatchQueue.main.async {
-                if case .success(let list) = result {
-                    self.employees = list
+                if case .success(let pair) = result {
+                    self.employees = pair.0
+                    self.ownerAvatarURL = pair.1
                     NotificationCenter.default.post(name: .wbEmployeesUpdated, object: nil)
                 }
             }
@@ -417,5 +449,15 @@ final class EmployeeStore {
 
     func employee(named name: String) -> Employee? {
         return employees.first { $0.name == name }
+    }
+
+    /// 头像刚改完先本地生效，不等下一次刷新
+    func applyAvatar(name: String, url: String?) {
+        if name == "owner" {
+            ownerAvatarURL = url
+        } else if let i = employees.firstIndex(where: { $0.name == name }) {
+            employees[i].avatarURL = url
+        }
+        NotificationCenter.default.post(name: .wbEmployeesUpdated, object: nil)
     }
 }

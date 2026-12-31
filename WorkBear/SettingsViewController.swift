@@ -1,10 +1,12 @@
 import UIKit
 
 /// 设置：服务器地址 / 记录备份导出 / 退出登录
-final class SettingsViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
+final class SettingsViewController: UIViewController, UITableViewDataSource, UITableViewDelegate,
+    UIImagePickerControllerDelegate, UINavigationControllerDelegate {
 
     private let tableView = UITableView()
     private let serverField = UITextField()
+    private let ownAvatarView = UIImageView()
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -17,26 +19,50 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
         tableView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tableView)
         tableView.wbPin(to: view)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(employeesUpdated),
+            name: .wbEmployeesUpdated, object: nil)
     }
 
-    func numberOfSections(in tableView: UITableView) -> Int { return 3 }
+    @objc private func employeesUpdated() {
+        ownAvatarView.wbLoad(urlString: EmployeeStore.shared.ownerAvatarURL,
+                             placeholder: wbAvatarPlaceholder(name: "我", size: 88))
+    }
+
+    func numberOfSections(in tableView: UITableView) -> Int { return 4 }
 
     func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
         switch section {
-        case 0: return "服务器"
-        case 1: return "记录备份"
+        case 0: return "我的头像"
+        case 1: return "服务器"
+        case 2: return "记录备份"
         default: return "账号"
         }
     }
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        return section == 1 ? 1 : 2
+        switch section {
+        case 0: return 1
+        case 2: return 1
+        default: return 2
+        }
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
         switch (indexPath.section, indexPath.row) {
         case (0, 0):
+            cell.textLabel?.text = "换我的头像"
+            cell.detailTextLabel?.text = "点这里从相册选图，聊天里自己消息右边显示"
+            cell.detailTextLabel?.textColor = UIColor.gray
+            ownAvatarView.layer.cornerRadius = 8
+            ownAvatarView.layer.masksToBounds = true
+            ownAvatarView.contentMode = .scaleAspectFill
+            ownAvatarView.frame = CGRect(x: 0, y: 0, width: 44, height: 44)
+            ownAvatarView.wbLoad(urlString: EmployeeStore.shared.ownerAvatarURL,
+                                 placeholder: wbAvatarPlaceholder(name: "我", size: 88))
+            cell.accessoryView = ownAvatarView
+        case (1, 0):
             cell.selectionStyle = .none
             serverField.text = APIClient.shared.baseURLString
             serverField.font = UIFont.systemFont(ofSize: 15)
@@ -52,16 +78,16 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
                 serverField.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
                 serverField.heightAnchor.constraint(equalToConstant: 40)
             ])
-        case (0, 1):
+        case (1, 1):
             cell.textLabel?.text = "保存服务器地址"
             cell.detailTextLabel?.text = "改了地址要重新登录（token 是跟服务器绑的）"
             cell.detailTextLabel?.textColor = UIColor.gray
-        case (1, 0):
+        case (2, 0):
             cell.textLabel?.text = "导出全部记录（JSON 备份）"
             cell.detailTextLabel?.text = "把聊天/看板/规则记录打包分享出去存着"
             cell.detailTextLabel?.textColor = UIColor.gray
             cell.accessoryType = .disclosureIndicator
-        case (2, 0):
+        case (3, 0):
             cell.selectionStyle = .none
             cell.textLabel?.text = "启用登录密码"
             cell.detailTextLabel?.text = "开：每次打开先输密码；关：用已存登录直接进群聊（首次仍要登录一次）"
@@ -85,11 +111,13 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
         switch (indexPath.section, indexPath.row) {
-        case (0, 1):
+        case (0, 0):
+            pickOwnAvatar()
+        case (1, 1):
             saveServer()
-        case (1, 0):
+        case (2, 0):
             exportRecords()
-        case (2, 1):
+        case (3, 1):
             confirmLogout()
         default:
             break
@@ -171,5 +199,67 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
             NotificationCenter.default.post(name: .wbLoggedOut, object: nil)
         })
         present(alert, animated: true, completion: nil)
+    }
+
+    // MARK: - 我的头像
+
+    private func pickOwnAvatar() {
+        let sheet = UIAlertController(title: "我的头像", message: nil,
+                                      preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "从相册选图", style: .default) { [weak self] _ in
+            let picker = UIImagePickerController()
+            picker.sourceType = .photoLibrary
+            picker.mediaTypes = ["public.image"]
+            picker.allowsEditing = true
+            picker.delegate = self
+            self?.present(picker, animated: true, completion: nil)
+        })
+        if let url = EmployeeStore.shared.ownerAvatarURL, !url.isEmpty {
+            sheet.addAction(UIAlertAction(title: "恢复默认字头像", style: .destructive) { [weak self] _ in
+                APIClient.shared.setAvatar(name: "owner", url: "") { result in
+                    DispatchQueue.main.async {
+                        switch result {
+                        case .success:
+                            EmployeeStore.shared.applyAvatar(name: "owner", url: nil)
+                            self?.wbToast("头像已恢复默认")
+                        case .failure(let e):
+                            self?.wbAlert("没改成", e.message)
+                        }
+                    }
+                }
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = view
+            pop.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+        }
+        present(sheet, animated: true, completion: nil)
+    }
+
+    func imagePickerController(_ picker: UIImagePickerController,
+                               didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        picker.dismiss(animated: true, completion: nil)
+        let image = (info[.editedImage] as? UIImage) ?? (info[.originalImage] as? UIImage)
+        guard let image = image, let data = wbAvatarJPEGData(image) else {
+            wbAlert("读不到这张图", "换一张试试")
+            return
+        }
+        wbToast("正在上传头像…")
+        APIClient.shared.uploadAvatar(name: "owner", imageData: data) { [weak self] result in
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let url):
+                    EmployeeStore.shared.applyAvatar(name: "owner", url: url)
+                    self?.wbToast("头像换好了")
+                case .failure(let e):
+                    self?.wbAlert("头像没换成", e.message)
+                }
+            }
+        }
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true, completion: nil)
     }
 }

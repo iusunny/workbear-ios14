@@ -72,13 +72,18 @@ struct Employee: Decodable {
     var statusText: String {
         if busy { return "忙碌" }
         if online { return "在线" }
-        if lastSeen > 0 { return "离线 · " + WBFormat.time(lastSeen) }
         return "离线"
     }
 }
 
 struct EmployeesResponse: Decodable {
     var employees: [Employee] = []
+    var ownerAvatarURL: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case employees
+        case ownerAvatarURL = "owner_avatar_url"
+    }
 }
 
 // MARK: - 资源（图片/视频/文件/语音）

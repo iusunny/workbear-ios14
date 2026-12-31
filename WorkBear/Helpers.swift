@@ -110,3 +110,15 @@ func wbAvatarPlaceholder(name: String, size: CGFloat) -> UIImage {
                   withAttributes: attrs)
     }
 }
+
+/// 头像图压缩：缩到最大 512x512 再转 JPEG，上传小、服务器存着不占地方
+func wbAvatarJPEGData(_ image: UIImage) -> Data? {
+    let maxSide: CGFloat = 512
+    let scale = min(1, maxSide / max(image.size.width, image.size.height))
+    let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+    let renderer = UIGraphicsImageRenderer(size: size)
+    let resized = renderer.image { _ in
+        image.draw(in: CGRect(origin: .zero, size: size))
+    }
+    return resized.jpegData(compressionQuality: 0.85)
+}

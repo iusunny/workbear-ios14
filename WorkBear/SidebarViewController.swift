@@ -2,7 +2,10 @@ import UIKit
 
 /// 左边栏：上面入口（群聊/下载列表/看板/规则/设置），下面员工卡片一排排。
 /// 点员工进 DM。员工忙闲颜色靠 EmployeeStore 定时刷新自动变。
-final class SidebarViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
+final class SidebarViewController: UIViewController, UITableViewDataSource, UITableViewDelegate,
+    UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+
+    private var avatarTargetName: String? = nil   // 正在给谁换头像
 
     var onSelectGroup: (() -> Void)?
     var onSelectEmployee: ((Employee) -> Void)?
@@ -44,7 +47,7 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
         header.addSubview(titleLabel)
 
         let subLabel = UILabel()
-        subLabel.text = "点员工单独聊天派活"
+        subLabel.text = "点员工聊天派活 · 长按卡片换头像"
         subLabel.font = UIFont.systemFont(ofSize: 12)
         subLabel.textColor = UIColor.white.withAlphaComponent(0.85)
         subLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -57,6 +60,10 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "MenuCell")
         tableView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tableView)
+
+        let longPress = UILongPressGestureRecognizer(
+            target: self, action: #selector(longPressedEmployee(_:)))
+        tableView.addGestureRecognizer(longPress)
 
         let refresh = UIRefreshControl()
         refresh.addTarget(self, action: #selector(pulledToRefresh(_:)), for: .valueChanged)
@@ -170,5 +177,79 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
         let employees = EmployeeStore.shared.employees
         guard indexPath.row < employees.count else { return }
         onSelectEmployee?(employees[indexPath.row])
+    }
+
+    // MARK: - 长按员工卡片换头像
+
+    @objc private func longPressedEmployee(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        let point = gesture.location(in: tableView)
+        guard let indexPath = tableView.indexPathForRow(at: point),
+              indexPath.section == 1 else { return }
+        let employees = EmployeeStore.shared.employees
+        guard indexPath.row < employees.count else { return }
+        let employee = employees[indexPath.row]
+
+        let sheet = UIAlertController(title: employee.name + "的头像",
+                                      message: nil, preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "从相册选图换头像", style: .default) { [weak self] _ in
+            self?.avatarTargetName = employee.name
+            let picker = UIImagePickerController()
+            picker.sourceType = .photoLibrary
+            picker.mediaTypes = ["public.image"]
+            picker.allowsEditing = true
+            picker.delegate = self
+            self?.present(picker, animated: true, completion: nil)
+        })
+        if let url = employee.avatarURL, !url.isEmpty {
+            sheet.addAction(UIAlertAction(title: "恢复默认字头像", style: .destructive) { [weak self] _ in
+                APIClient.shared.setAvatar(name: employee.name, url: "") { result in
+                    DispatchQueue.main.async {
+                        switch result {
+                        case .success:
+                            EmployeeStore.shared.applyAvatar(name: employee.name, url: nil)
+                            self?.wbToast(employee.name + "头像已恢复默认")
+                        case .failure(let e):
+                            self?.wbAlert("没改成", e.message)
+                        }
+                    }
+                }
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = tableView
+            pop.sourceRect = CGRect(origin: point, size: CGSize(width: 1, height: 1))
+        }
+        present(sheet, animated: true, completion: nil)
+    }
+
+    func imagePickerController(_ picker: UIImagePickerController,
+                               didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        picker.dismiss(animated: true, completion: nil)
+        guard let name = avatarTargetName else { return }
+        avatarTargetName = nil
+        let image = (info[.editedImage] as? UIImage) ?? (info[.originalImage] as? UIImage)
+        guard let image = image, let data = wbAvatarJPEGData(image) else {
+            wbAlert("读不到这张图", "换一张试试")
+            return
+        }
+        wbToast("正在上传" + name + "的头像…")
+        APIClient.shared.uploadAvatar(name: name, imageData: data) { [weak self] result in
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let url):
+                    EmployeeStore.shared.applyAvatar(name: name, url: url)
+                    self?.wbToast(name + "头像换好了")
+                case .failure(let e):
+                    self?.wbAlert("头像没换成", e.message)
+                }
+            }
+        }
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        avatarTargetName = nil
+        picker.dismiss(animated: true, completion: nil)
     }
 }

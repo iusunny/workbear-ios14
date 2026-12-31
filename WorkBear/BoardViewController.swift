@@ -1,20 +1,26 @@
 import UIKit
 
-/// 看板：任务列表，点进去看详情，可以取消/完成，右上角新建。
+/// 看板：按「进行中 / 已完成」分组。进行中置顶、卡片突出；
+/// 已完成默认折叠、灰显，点头部展开。点卡片看详情，右上角新建。
 final class BoardViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
 
     private let tableView = UITableView()
-    private var tasks: [BoardTask] = []
+    private var activeTasks: [BoardTask] = []     // 进行中 + 待办 + 失败（没结束的）
+    private var finishedTasks: [BoardTask] = []   // 已完成 + 已取消
+    private var finishedExpanded = false          // 已完成默认折叠
+    private var loaded = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "看板"
-        view.backgroundColor = UIColor.white
+        view.backgroundColor = UIColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1)
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             barButtonSystemItem: .add, target: self, action: #selector(newTaskTapped))
 
         tableView.dataSource = self
         tableView.delegate = self
+        tableView.backgroundColor = .clear
+        tableView.separatorStyle = .none
         tableView.register(BoardCell.self, forCellReuseIdentifier: BoardCell.reuseId)
         tableView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tableView)
@@ -39,10 +45,21 @@ final class BoardViewController: UIViewController, UITableViewDataSource, UITabl
                 self.tableView.refreshControl?.endRefreshing()
                 switch result {
                 case .success(let list):
-                    // 没做完的排前面，新的排前面
-                    self.tasks = list.sorted {
-                        if $0.isFinished != $1.isFinished { return !$0.isFinished }
+                    self.loaded = true
+                    // 进行中的排最前，其次待办/失败，组内新的在前
+                    func rank(_ t: BoardTask) -> Int {
+                        switch t.statusText {
+                        case "进行中": return 0
+                        case "待办": return 1
+                        default: return 2
+                        }
+                    }
+                    self.activeTasks = list.filter { !$0.isFinished }.sorted {
+                        if rank($0) != rank($1) { return rank($0) < rank($1) }
                         return $0.createdTs > $1.createdTs
+                    }
+                    self.finishedTasks = list.filter { $0.isFinished }.sorted {
+                        $0.updatedTs > $1.updatedTs
                     }
                     self.tableView.reloadData()
                 case .failure(let e):
@@ -59,84 +76,182 @@ final class BoardViewController: UIViewController, UITableViewDataSource, UITabl
         present(nav, animated: true, completion: nil)
     }
 
+    @objc private func toggleFinished() {
+        finishedExpanded = !finishedExpanded
+        tableView.reloadSections(IndexSet(integer: 1), with: .automatic)
+    }
+
+    // MARK: - 分组
+
+    func numberOfSections(in tableView: UITableView) -> Int { return 2 }
+
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        return max(tasks.count, 1)
+        if section == 0 { return max(activeTasks.count, 1) }
+        return finishedExpanded ? finishedTasks.count : 0
+    }
+
+    func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
+        return 44
+    }
+
+    func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+        let header = UIView()
+        let label = UILabel()
+        label.font = UIFont.boldSystemFont(ofSize: 16)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
+            label.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            label.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16)
+        ])
+        if section == 0 {
+            header.backgroundColor = WBColor.busy.withAlphaComponent(0.16)
+            label.textColor = UIColor(red: 0.75, green: 0.38, blue: 0.0, alpha: 1)
+            label.text = activeTasks.isEmpty
+                ? "🔴 进行中 · 没有"
+                : "🔴 进行中 · \(activeTasks.count) 条"
+        } else {
+            header.backgroundColor = UIColor.black.withAlphaComponent(0.06)
+            label.textColor = UIColor.darkGray
+            let arrow = finishedExpanded ? "▾ 收起" : "▸ 点开看"
+            label.text = "✅ 已完成 · \(finishedTasks.count) 条    \(arrow)"
+            let tap = UITapGestureRecognizer(target: self, action: #selector(toggleFinished))
+            header.addGestureRecognizer(tap)
+            header.isUserInteractionEnabled = true
+        }
+        return header
     }
 
     func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
-        return tasks.isEmpty ? 70 : UITableView.automaticDimension
+        if indexPath.section == 0 && activeTasks.isEmpty { return 64 }
+        return UITableView.automaticDimension
     }
 
     func tableView(_ tableView: UITableView,
                    estimatedHeightForRowAt indexPath: IndexPath) -> CGFloat {
-        return 78
+        return 92
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        if tasks.isEmpty {
+        if indexPath.section == 0 && activeTasks.isEmpty {
             let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
-            cell.textLabel?.text = "看板上还没有任务，点右上角 + 新建，或者在 DM 里勾选派活"
+            cell.textLabel?.text = loaded
+                ? "现在没有进行中的活，点右上角 + 新建，或者在 DM 里勾选派活"
+                : "正在拉看板…"
             cell.textLabel?.numberOfLines = 0
+            cell.textLabel?.font = UIFont.systemFont(ofSize: 15)
             cell.textLabel?.textColor = UIColor.gray
+            cell.backgroundColor = .clear
             cell.selectionStyle = .none
             return cell
         }
+        let task = indexPath.section == 0
+            ? activeTasks[indexPath.row] : finishedTasks[indexPath.row]
         let cell = tableView.dequeueReusableCell(
             withIdentifier: BoardCell.reuseId, for: indexPath) as! BoardCell
-        cell.configure(task: tasks[indexPath.row])
-        cell.accessoryType = .disclosureIndicator
+        cell.configure(task: task)
         return cell
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        guard indexPath.row < tasks.count else { return }
-        let detail = BoardDetailViewController(task: tasks[indexPath.row])
+        let task: BoardTask
+        if indexPath.section == 0 {
+            guard indexPath.row < activeTasks.count else { return }
+            task = activeTasks[indexPath.row]
+        } else {
+            guard indexPath.row < finishedTasks.count else { return }
+            task = finishedTasks[indexPath.row]
+        }
+        let detail = BoardDetailViewController(task: task)
         detail.onChanged = { [weak self] in self?.load() }
         navigationController?.pushViewController(detail, animated: true)
     }
 }
 
+/// 看板卡片：白底圆角 + 左边状态色条 + 状态色块，派给谁/时间一行看清，已完成灰显
 final class BoardCell: UITableViewCell {
     static let reuseId = "BoardCell"
 
+    private let cardView = UIView()
+    private let colorBar = UIView()
     private let titleLabel = UILabel()
+    private let detailLabel = UILabel()
     private let metaLabel = UILabel()
     private let statusLabel = UILabel()
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
-        titleLabel.font = UIFont.boldSystemFont(ofSize: 16)
+        selectionStyle = .none
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
+
+        cardView.backgroundColor = .white
+        cardView.layer.cornerRadius = 12
+        cardView.layer.shadowColor = UIColor.black.cgColor
+        cardView.layer.shadowOpacity = 0.08
+        cardView.layer.shadowOffset = CGSize(width: 0, height: 1)
+        cardView.layer.shadowRadius = 3
+        cardView.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(cardView)
+
+        colorBar.layer.cornerRadius = 3
+        colorBar.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(colorBar)
+
+        titleLabel.font = UIFont.boldSystemFont(ofSize: 17)
         titleLabel.numberOfLines = 2
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        contentView.addSubview(titleLabel)
+        cardView.addSubview(titleLabel)
 
-        metaLabel.font = UIFont.systemFont(ofSize: 13)
-        metaLabel.textColor = UIColor.gray
+        detailLabel.font = UIFont.systemFont(ofSize: 14)
+        detailLabel.textColor = UIColor.gray
+        detailLabel.numberOfLines = 1
+        detailLabel.lineBreakMode = .byTruncatingTail
+        detailLabel.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(detailLabel)
+
+        metaLabel.font = UIFont.systemFont(ofSize: 14)
         metaLabel.translatesAutoresizingMaskIntoConstraints = false
-        contentView.addSubview(metaLabel)
+        cardView.addSubview(metaLabel)
 
         statusLabel.font = UIFont.boldSystemFont(ofSize: 13)
         statusLabel.textAlignment = .center
-        statusLabel.layer.cornerRadius = 6
+        statusLabel.textColor = .white
+        statusLabel.layer.cornerRadius = 11
         statusLabel.layer.masksToBounds = true
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        contentView.addSubview(statusLabel)
+        cardView.addSubview(statusLabel)
 
         NSLayoutConstraint.activate([
-            statusLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -34),
-            statusLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 12),
-            statusLabel.widthAnchor.constraint(equalToConstant: 64),
+            cardView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 12),
+            cardView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
+            cardView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6),
+            cardView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -6),
+
+            colorBar.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 10),
+            colorBar.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 12),
+            colorBar.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -12),
+            colorBar.widthAnchor.constraint(equalToConstant: 5),
+
+            statusLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -12),
+            statusLabel.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 12),
+            statusLabel.widthAnchor.constraint(equalToConstant: 68),
             statusLabel.heightAnchor.constraint(equalToConstant: 24),
 
-            titleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
-            titleLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 10),
+            titleLabel.leadingAnchor.constraint(equalTo: colorBar.trailingAnchor, constant: 10),
+            titleLabel.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 12),
             titleLabel.trailingAnchor.constraint(equalTo: statusLabel.leadingAnchor, constant: -10),
 
+            detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
+            detailLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -12),
+
             metaLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            metaLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
-            metaLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14),
-            metaLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -10)
+            metaLabel.topAnchor.constraint(equalTo: detailLabel.bottomAnchor, constant: 6),
+            metaLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -12),
+            metaLabel.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -12)
         ])
     }
 
@@ -144,27 +259,40 @@ final class BoardCell: UITableViewCell {
 
     func configure(task: BoardTask) {
         titleLabel.text = task.title.isEmpty ? "（没标题）" : task.title
-        var meta = "派给：" + (task.assignee.isEmpty ? "没指定" : task.assignee)
+        let detail = task.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        detailLabel.text = detail.isEmpty ? nil : detail
+        detailLabel.isHidden = detail.isEmpty
+
+        var meta = "👤 派给 " + (task.assignee.isEmpty ? "没指定" : task.assignee)
         if task.createdTs > 0 {
-            meta += " · " + WBFormat.time(task.createdTs)
+            meta += "    🕐 " + WBFormat.time(task.createdTs)
         }
         metaLabel.text = meta
+
         statusLabel.text = task.statusText
+        let color: UIColor
         switch task.statusText {
-        case "进行中":
-            statusLabel.backgroundColor = WBColor.busy.withAlphaComponent(0.18)
-            statusLabel.textColor = WBColor.busy
-        case "已完成":
-            statusLabel.backgroundColor = WBColor.online.withAlphaComponent(0.18)
-            statusLabel.textColor = WBColor.online
-        case "已取消", "失败":
-            statusLabel.backgroundColor = UIColor.gray.withAlphaComponent(0.18)
-            statusLabel.textColor = UIColor.gray
-        default:
-            statusLabel.backgroundColor = WBColor.accent.withAlphaComponent(0.15)
-            statusLabel.textColor = WBColor.accent
+        case "进行中": color = WBColor.busy
+        case "已完成": color = WBColor.online
+        case "已取消": color = UIColor.gray
+        case "失败": color = WBColor.danger
+        default: color = WBColor.accent
         }
-        titleLabel.textColor = task.isFinished ? UIColor.gray : UIColor.black
+        statusLabel.backgroundColor = color
+        colorBar.backgroundColor = color
+
+        // 已完成灰显，进行中突出
+        if task.isFinished {
+            cardView.backgroundColor = UIColor(white: 0.97, alpha: 1)
+            titleLabel.textColor = UIColor.gray
+            metaLabel.textColor = UIColor.gray
+            cardView.alpha = 0.75
+        } else {
+            cardView.backgroundColor = .white
+            titleLabel.textColor = UIColor.black
+            metaLabel.textColor = UIColor.darkGray
+            cardView.alpha = 1
+        }
     }
 }
 

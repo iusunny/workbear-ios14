@@ -138,7 +138,7 @@ final class MessageCell: UITableViewCell {
 
         let isSystem = message.kind == "system"
         systemLabel.isHidden = !isSystem
-        avatarView.isHidden = isSystem || message.isMine
+        avatarView.isHidden = isSystem
         nameLabel.isHidden = isSystem || message.isMine
         timeLabel.isHidden = isSystem
         bubbleView.isHidden = isSystem
@@ -251,7 +251,7 @@ final class MessageCell: UITableViewCell {
             return m
         }
         m.headerH = message.isMine ? 14 : 18
-        let bubbleMaxW = width - (message.isMine ? 76 : 104)
+        let bubbleMaxW = width - 104
         let contentMaxW = bubbleMaxW - 20
 
         if !message.recalled, let q = quoteText, !q.isEmpty {
@@ -323,8 +323,9 @@ final class MessageCell: UITableViewCell {
         let bubbleY = headerY + m.headerH + 2
         let bubbleX: CGFloat
         if message.isMine {
-            bubbleX = width - 12 - m.bubbleW
-            timeLabel.frame = CGRect(x: width - 112, y: headerY, width: 100, height: 14)
+            avatarView.frame = CGRect(x: width - 48, y: headerY, width: 36, height: 36)
+            bubbleX = width - 56 - m.bubbleW
+            timeLabel.frame = CGRect(x: width - 160, y: headerY, width: 100, height: 14)
             timeLabel.textAlignment = .right
         } else {
             avatarView.frame = CGRect(x: 12, y: headerY, width: 36, height: 36)
@@ -409,8 +410,10 @@ final class EmployeeCell: UITableViewCell {
 
         extraLabel.font = UIFont.systemFont(ofSize: 12)
         extraLabel.textColor = UIColor.darkGray
-        extraLabel.numberOfLines = 1
-        extraLabel.lineBreakMode = .byTruncatingTail
+        extraLabel.numberOfLines = 0
+        extraLabel.lineBreakMode = .byWordWrapping
+        extraLabel.adjustsFontSizeToFitWidth = true
+        extraLabel.minimumScaleFactor = 0.85
         extraLabel.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(extraLabel)
 
@@ -489,10 +492,35 @@ final class EmployeeCell: UITableViewCell {
 
         var parts: [String] = []
         if let extra = employee.extraTokens, !extra.isEmpty {
-            parts.append("额外词元 " + extra)
+            parts.append("额外 " + EmployeeCell.shortExtra(extra))
         }
-        parts.append(employee.videoUsedUp ? "视频额度已用完" : "视频额度还有")
+        parts.append(employee.videoUsedUp ? "视频❌已用完" : "视频✅未用完")
         extraLabel.text = parts.joined(separator: " · ")
         extraLabel.textColor = employee.videoUsedUp ? WBColor.danger : UIColor.darkGray
+    }
+
+    /// 额外词元简洁显示："还剩 303亿词元" -> "303亿"；纯数字按亿换算；认不出就去掉啰嗦词
+    static func shortExtra(_ raw: String) -> String {
+        let text = raw.trimmingCharacters(in: .whitespaces)
+        // 找 "数字亿"
+        if let r = text.range(of: "[0-9]+(\.[0-9]+)?\s*亿", options: .regularExpression) {
+            return String(text[r]).replacingOccurrences(of: " ", with: "")
+        }
+        // 纯数字（个位词元数）-> 亿
+        if let v = Double(text), v > 0 {
+            let yi = v / 100_000_000.0
+            if yi >= 100 { return String(format: "%.0f亿", yi) }
+            if yi >= 1 { return String(format: "%.1f亿", yi) }
+            return String(format: "%.0f万", v / 10_000.0)
+        }
+        if text.contains("看不到") { return "看不到" }
+        var t = text
+        for w in ["还剩", "剩余", "词元", "tokens", "token"] {
+            t = t.replacingOccurrences(of: w, with: "")
+        }
+        t = t.trimmingCharacters(in: .whitespaces)
+        // 太长的说明截短，别把视频额度挤没（label 本身可换行，这是兜底）
+        if t.count > 10 { t = String(t.prefix(10)) }
+        return t.isEmpty ? "—" : t
     }
 }

@@ -28,6 +28,8 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private let textView = UITextView()
     private let placeholderLabel = UILabel()
     private let sendButton = UIButton(type: .system)
+    private let toTopButton = UIButton(type: .system)
+    private let toBottomButton = UIButton(type: .system)
 
     private var audioRecorder: AVAudioRecorder?
     private var recordTimer: Timer?
@@ -83,6 +85,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         tableView.addGestureRecognizer(longPress)
 
         buildInputBar()
+        buildJumpButtons()
 
         NSLayoutConstraint.activate([
             tableView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
@@ -134,6 +137,53 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         coordinator.animate(alongsideTransition: nil) { [weak self] _ in
             self?.tableView.reloadData()
         }
+    }
+
+    /// 右边悬浮「到顶 / 到底」按钮：聊天记录长时一键跳，不用一直滑
+    private func buildJumpButtons() {
+        for (button, symbol, action) in [
+            (toTopButton, "chevron.up", #selector(jumpToTop)),
+            (toBottomButton, "chevron.down", #selector(jumpToBottom))
+        ] {
+            button.setImage(UIImage(systemName: symbol), for: .normal)
+            button.tintColor = .white
+            button.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+            button.layer.cornerRadius = 20
+            button.translatesAutoresizingMaskIntoConstraints = false
+            button.addTarget(self, action: action, for: .touchUpInside)
+            button.isHidden = true
+            view.addSubview(button)
+        }
+        NSLayoutConstraint.activate([
+            toBottomButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
+            toBottomButton.bottomAnchor.constraint(equalTo: inputContainer.topAnchor, constant: -14),
+            toBottomButton.widthAnchor.constraint(equalToConstant: 40),
+            toBottomButton.heightAnchor.constraint(equalToConstant: 40),
+            toTopButton.trailingAnchor.constraint(equalTo: toBottomButton.trailingAnchor),
+            toTopButton.bottomAnchor.constraint(equalTo: toBottomButton.topAnchor, constant: -10),
+            toTopButton.widthAnchor.constraint(equalToConstant: 40),
+            toTopButton.heightAnchor.constraint(equalToConstant: 40)
+        ])
+    }
+
+    @objc private func jumpToTop() {
+        guard !messages.isEmpty else { return }
+        tableView.scrollToRow(at: IndexPath(row: 0, section: 0),
+                              at: .top, animated: true)
+    }
+
+    @objc private func jumpToBottom() {
+        scrollToBottom(animated: true)
+    }
+
+    /// 滑的时候决定两个按钮露不露：贴顶藏到顶，贴底藏到底，中间都露
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard scrollView === tableView else { return }
+        let nearTop = scrollView.contentOffset.y <= 80
+        let nearBottom = isNearBottom()
+        let hasMany = messages.count > 8
+        toTopButton.isHidden = !hasMany || nearTop
+        toBottomButton.isHidden = !hasMany || nearBottom
     }
 
     private func buildInputBar() {
@@ -508,7 +558,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         let cell = tableView.dequeueReusableCell(
             withIdentifier: MessageCell.reuseId, for: indexPath) as! MessageCell
         let msg = messages[indexPath.row]
-        let avatarURL = EmployeeStore.shared.employee(named: msg.sender)?.avatarURL
+        let avatarURL = msg.isMine
+            ? EmployeeStore.shared.ownerAvatarURL
+            : EmployeeStore.shared.employee(named: msg.sender)?.avatarURL
         cell.configure(message: msg, quoteText: quoteText(for: msg), avatarURL: avatarURL)
         cell.onDownload = { [weak self] in
             guard let res = msg.resource else { return }
