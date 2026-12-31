@@ -334,13 +334,27 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         let playerVC = AVPlayerViewController()
         playerVC.player = player
         playerVC.showsPlaybackControls = true
+        playerVC.videoGravity = .resizeAspect
         playerVC.view.backgroundColor = .black
         // 嵌进这一页（子控制器），不 present 新页面，层级不会出问题
         addChild(playerVC)
         let container = pages[index].container
         playerVC.view.frame = container.bounds
         playerVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        container.insertSubview(playerVC.view, at: 0)
+        // 播放器必须在封面图上面！以前 insertSubview(at: 0) 把播放器压在
+        // 封面底下：声音在播，画面和播放控件全被封面图盖住，看着像停在封面。
+        if let thumb = pages[index].thumbView {
+            container.insertSubview(playerVC.view, aboveSubview: thumb)
+        } else {
+            container.addSubview(playerVC.view)
+        }
+        // 转圈和错误重试按钮再压到播放器上面
+        if let spinner = pages[index].spinner {
+            container.bringSubviewToFront(spinner)
+        }
+        if let errorButton = pages[index].errorButton {
+            container.bringSubviewToFront(errorButton)
+        }
         playerVC.didMove(toParent: self)
 
         activePlayer = player
@@ -353,8 +367,20 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
                 switch item.status {
                 case .readyToPlay:
                     self.pages[index].spinner?.stopAnimating()
+                    // 能播了就把封面/文件名/播放键全藏掉，别盖画面
+                    self.pages[index].thumbView?.isHidden = true
                     self.pages[index].fallbackLabel?.isHidden = true
+                    self.pages[index].playButton?.isHidden = true
                     self.pages[index].errorButton?.isHidden = true
+                    if let playerView = self.activePlayerVC?.view {
+                        self.pages[index].container.bringSubviewToFront(playerView)
+                        if let spinner = self.pages[index].spinner {
+                            self.pages[index].container.bringSubviewToFront(spinner)
+                        }
+                        if let errorButton = self.pages[index].errorButton {
+                            self.pages[index].container.bringSubviewToFront(errorButton)
+                        }
+                    }
                     self.activePlayer?.play()
                 case .failed:
                     let msg = item.error?.localizedDescription
@@ -376,6 +402,8 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         rateObservation = nil
         if let idx = activeVideoIndex, idx < pages.count {
             pages[idx].spinner?.stopAnimating()
+            // 停播把封面恢复出来，下次点开还是封面+播放键
+            pages[idx].thumbView?.isHidden = false
             if pages[idx].errorButton?.isHidden == true {
                 pages[idx].playButton?.isHidden = false
             }
@@ -394,6 +422,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         guard index < pages.count else { return }
         let res = resources[index]
         pages[index].spinner?.stopAnimating()
+        pages[index].thumbView?.isHidden = false
         pages[index].playButton?.isHidden = true
         var text = "播放失败：\(message)"
         if res.isLinkExpired {
