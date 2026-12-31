@@ -503,7 +503,7 @@ final class EmployeeCell: UITableViewCell {
     static func shortExtra(_ raw: String) -> String {
         let text = raw.trimmingCharacters(in: .whitespaces)
         // 找 "数字亿"
-        if let r = text.range(of: "[0-9]+(\.[0-9]+)?\s*亿", options: .regularExpression) {
+        if let r = text.range(of: "[0-9]+(\\.[0-9]+)?\\s*亿", options: .regularExpression) {
             return String(text[r]).replacingOccurrences(of: " ", with: "")
         }
         // 纯数字（个位词元数）-> 亿
