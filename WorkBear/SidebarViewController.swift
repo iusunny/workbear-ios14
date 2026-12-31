@@ -87,6 +87,7 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
         tableView.dataSource = self
         tableView.delegate = self
         tableView.backgroundColor = .clear
+        tableView.separatorInset = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 0)
         tableView.register(EmployeeCell.self, forCellReuseIdentifier: EmployeeCell.reuseId)
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "MenuCell")
         tableView.translatesAutoresizingMaskIntoConstraints = false
@@ -112,21 +113,38 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
 
         let bottomItems: [(title: String, icon: String, action: Selector)] = [
             ("下载", "arrow.down.circle.fill", #selector(downloadsTapped)),
-            ("看板", "list.bullet.rectangle.fill", #selector(boardTapped)),
+            ("看板", "square.grid.2x2.fill", #selector(boardTapped)),
             ("规则", "book.fill", #selector(rulesTapped)),
             ("设置", "gearshape.fill", #selector(settingsTapped))
         ]
         var lastButton: UIButton? = nil
         for item in bottomItems {
-            let b = UIButton(type: .system)
-            b.setImage(UIImage(systemName: item.icon), for: .normal)
-            b.setTitle(item.title, for: .normal)
-            b.titleLabel?.font = UIFont.systemFont(ofSize: 12)
-            b.tintColor = WBColor.accent
-            b.setTitleColor(UIColor.darkGray, for: .normal)
-            // 图标在上、文字在下
-            b.titleEdgeInsets = UIEdgeInsets(top: 30, left: -24, bottom: 0, right: 0)
-            b.imageEdgeInsets = UIEdgeInsets(top: -16, left: 0, bottom: 0, right: -30)
+            let b = UIButton(type: .custom)
+            // 图标名在 iOS14 上不存在时 UIImage 为 nil（看板就是这么没图标的），给兜底
+            let icon = UIImage(systemName: item.icon) ?? UIImage(systemName: "square.grid.2x2.fill")
+            let iconView = UIImageView(image: icon)
+            iconView.tintColor = WBColor.accent
+            iconView.contentMode = .scaleAspectFit
+            iconView.isUserInteractionEnabled = false
+            iconView.translatesAutoresizingMaskIntoConstraints = false
+            b.addSubview(iconView)
+            let label = UILabel()
+            label.text = item.title
+            label.font = UIFont.systemFont(ofSize: 12)
+            label.textColor = UIColor.darkGray
+            label.textAlignment = .center
+            label.isUserInteractionEnabled = false
+            label.translatesAutoresizingMaskIntoConstraints = false
+            b.addSubview(label)
+            NSLayoutConstraint.activate([
+                iconView.topAnchor.constraint(equalTo: b.topAnchor, constant: 8),
+                iconView.centerXAnchor.constraint(equalTo: b.centerXAnchor),
+                iconView.widthAnchor.constraint(equalToConstant: 24),
+                iconView.heightAnchor.constraint(equalToConstant: 24),
+                label.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 3),
+                label.centerXAnchor.constraint(equalTo: b.centerXAnchor),
+                label.heightAnchor.constraint(equalToConstant: 16)
+            ])
             b.addTarget(self, action: item.action, for: .touchUpInside)
             b.translatesAutoresizingMaskIntoConstraints = false
             bottomBar.addSubview(b)
@@ -140,22 +158,23 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
             }
             NSLayoutConstraint.activate([
                 b.topAnchor.constraint(equalTo: bottomBar.topAnchor),
-                b.bottomAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.bottomAnchor)
+                // 按钮只占安全区以上的部分，不贴 Home 横条
+                b.bottomAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.bottomAnchor, constant: -4)
             ])
             lastButton = b
         }
         lastButton?.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor).isActive = true
 
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: view.topAnchor),
+            header.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             header.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             header.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            header.heightAnchor.constraint(equalToConstant: 108),
+            header.heightAnchor.constraint(equalToConstant: 72),
 
             logo.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 14),
-            logo.bottomAnchor.constraint(equalTo: header.bottomAnchor, constant: -14),
-            logo.widthAnchor.constraint(equalToConstant: 48),
-            logo.heightAnchor.constraint(equalToConstant: 48),
+            logo.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            logo.widthAnchor.constraint(equalToConstant: 44),
+            logo.heightAnchor.constraint(equalToConstant: 44),
 
             titleLabel.leadingAnchor.constraint(equalTo: logo.trailingAnchor, constant: 12),
             titleLabel.bottomAnchor.constraint(equalTo: logo.centerYAnchor, constant: 2),
@@ -167,7 +186,7 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
             groupButton.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 10),
             groupButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
             groupButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
-            groupButton.heightAnchor.constraint(equalToConstant: 58),
+            groupButton.heightAnchor.constraint(equalToConstant: 52),
 
             groupIcon.leadingAnchor.constraint(equalTo: groupButton.leadingAnchor, constant: 14),
             groupIcon.centerYAnchor.constraint(equalTo: groupButton.centerYAnchor),
@@ -193,7 +212,7 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
             bottomBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             bottomBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             bottomBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            bottomBar.heightAnchor.constraint(equalToConstant: 74)
+            bottomBar.heightAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.heightAnchor, constant: 62)
         ])
 
         NotificationCenter.default.addObserver(
@@ -231,6 +250,10 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
         }
     }
 
+    func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
+        return 28
+    }
+
     func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
         return "员工（\(EmployeeStore.shared.employees.count)）"
     }
@@ -246,7 +269,7 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
 
     func tableView(_ tableView: UITableView,
                    estimatedHeightForRowAt indexPath: IndexPath) -> CGFloat {
-        return 96
+        return 68
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
