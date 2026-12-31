@@ -360,6 +360,11 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         if useHeaders && ImageLoader.isServeo(url) {
             headers["serveo-skip-browser-warning"] = "true"
         }
+        if useHeaders {
+            for (k, v) in WBVideoLinkResolver.playbackHeaders(for: url) {
+                headers[k] = v
+            }
+        }
         if let base = URL(string: APIClient.shared.baseURLString),
            url.host == base.host,
            let t = APIClient.shared.token, !t.isEmpty {
@@ -427,9 +432,33 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
                 case .failed:
                     // 带跳警告头播失败（无法完成操作）就去掉自定义头自动重试一次：
                     // AVPlayer 不是浏览器，Serveo 警告页本来就不拦它
-                    if !self.playbackRetriedWithoutHeaders {
+                    // 只有 Serveo 跳警告头才值得去掉重试；xhamster CDN 的
+                    // Referer/UA 是必需的，去掉只会再失败一次
+                    if !self.playbackRetriedWithoutHeaders,
+                       let u = URL(string: self.resources[index].url),
+                       ImageLoader.isServeo(u) {
                         self.playbackRetriedWithoutHeaders = true
                         self.startPlayback(index: index, useHeaders: false)
+                        return
+                    }
+                    // 网上视频现抓的直链播失败（过期/CDN拒）：回原页现抓一条
+                    // 新的自动播，每条只自动抓一次，不进下载列表
+                    if let page = self.resources[index].pageUrl, !page.isEmpty,
+                       !self.autoRefreshAsked.contains("page-" + self.resources[index].id) {
+                        self.autoRefreshAsked.insert("page-" + self.resources[index].id)
+                        self.pages[index].spinner?.startAnimating()
+                        WBVideoLinkResolver.resolve(pageURL: page) { [weak self] direct in
+                            guard let self = self, index < self.resources.count else { return }
+                            if let direct = direct, !direct.isEmpty,
+                               direct != self.resources[index].url {
+                                self.resources[index].url = direct
+                                self.playbackRetriedWithoutHeaders = false
+                                self.startPlayback(index: index)
+                            } else {
+                                self.showPlaybackError(index: index,
+                                    message: "直链现抓也没播成，点重试再抓一次")
+                            }
+                        }
                         return
                     }
                     let err = item.error ?? self.activePlayer?.error
@@ -631,7 +660,24 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
             DownloadManager.shared.refreshOnly(resource: resources[i])
             return
         }
-        if resources[i].mediaKind == "video" {
+        if let page = resources[i].pageUrl, !page.isEmpty {
+            // 网上视频：重试就是回原页现抓一条新直链再播
+            pages[i].errorButton?.isHidden = true
+            pages[i].spinner?.startAnimating()
+            autoRefreshAsked.remove("page-" + resources[i].id)
+            WBVideoLinkResolver.resolve(pageURL: page) { [weak self] direct in
+                guard let self = self, i < self.resources.count else { return }
+                if let direct = direct, !direct.isEmpty {
+                    self.resources[i].url = direct
+                    self.playbackRetriedWithoutHeaders = false
+                    self.startPlayback(index: i)
+                } else if let u = URL(string: page) {
+                    self.pages[i].spinner?.stopAnimating()
+                    wbToast("直链没抓到，去原站看")
+                    UIApplication.shared.open(u, options: [:], completionHandler: nil)
+                }
+            }
+        } else if resources[i].mediaKind == "video" {
             loadPage(i)
             playbackRetriedWithoutHeaders = false
             startPlayback(index: i)

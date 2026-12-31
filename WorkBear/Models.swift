@@ -98,6 +98,7 @@ struct WBResource: Decodable {
     var mime: String? = nil
     var expired: Bool = false   // 旧 bearme 直链已失效，点刷新喊员工换新
     var thumbUrl: String? = nil  // 服务器给的封面小图（thumb_url），优先用它，别抽帧
+    var pageUrl: String? = nil   // 网上视频页原地址（现抓直链播，失败再现抓）
     var expiresAt: Double? = nil // 直链过期时间（expires_at，秒或毫秒都认）
     var isLegacy: Bool { id.hasPrefix("legacy-") }
 
@@ -127,6 +128,7 @@ struct WBResource: Decodable {
         mime = flexString(c, "mime")
         expired = flexBool(c, "expired") ?? false
         thumbUrl = flexString(c, "thumb_url")
+        pageUrl = nil
         expiresAt = flexDouble(c, "expires_at")
         if expiresAt == nil, let s = flexString(c, "expires_at"), !s.isEmpty {
             // expires_at 也可能是 ISO 时间字符串
@@ -143,6 +145,16 @@ struct WBResource: Decodable {
 
     /// 归一化类型：优先 kind，其次 mime，最后看扩展名
     var mediaKind: String {
+        // 员工把 xhamster 等网页链接登记成 kind=video 时，url 是网页不是文件，
+        // 拿去 AVPlayer 播就是 -11850 操作停止。网页链接一律按 link 走现抓直链，
+        // 不管登记的 kind/mime 写的是什么。真文件（.mp4/.m3u8 等）不受影响。
+        if let u = URL(string: url), let host = u.host?.lowercased() {
+            let ext = (u.path as NSString).pathExtension.lowercased()
+            if !["mp4", "mov", "m4v", "webm", "mkv", "avi", "m3u8"].contains(ext),
+               Message.isVideoPageLink(host: host, path: u.path) {
+                return "link"
+            }
+        }
         let k = kind.lowercased()
         if k == "image" || k == "photo" || k == "picture" { return "image" }
         if k == "video" { return "video" }

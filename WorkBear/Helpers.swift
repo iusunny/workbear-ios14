@@ -153,13 +153,25 @@ func wbAvatarJPEGData(_ image: UIImage) -> Data? {
 // 点卡时手机自己用桌面版页面现抓一条新的，IP 对得上，App 里直接播；
 // 抓不到才打开原站。每次点都现抓，不存旧直链。
 enum WBVideoLinkResolver {
+    static let desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+
+    /// 现抓的 CDN 直链播放/下载要带的头：CDN 认 Referer+浏览器 UA，
+    /// AVPlayer 默认 UA 又没 Referer 会被拒，报 -11850 操作停止。
+    static func playbackHeaders(for url: URL) -> [String: String] {
+        guard let host = url.host?.lowercased(),
+              host.contains("xhcdn") || host.contains("ahcdn")
+                || host.contains("xhamster") else { return [:] }
+        return ["User-Agent": desktopUA, "Referer": "https://xhamster.com/"]
+    }
+
     static func resolve(pageURL: String, completion: @escaping (String?) -> Void) {
         guard let url = URL(string: pageURL) else { completion(nil); return }
         var req = URLRequest(url: url, timeoutInterval: 20)
         // 桌面版 UA 才能拿到带直链的完整页面，手机版只有年龄墙
-        req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
-                     forHTTPHeaderField: "User-Agent")
+        req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
         req.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
+        req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        req.setValue("https://xhamster.com/", forHTTPHeaderField: "Referer")
         URLSession.shared.dataTask(with: req) { data, _, _ in
             var found: String? = nil
             if let data = data, let html = String(data: data, encoding: .utf8) {
@@ -171,6 +183,8 @@ enum WBVideoLinkResolver {
 
     static func extract(from html: String) -> String? {
         let text = html.replacingOccurrences(of: "\\/", with: "/")
+            .replacingOccurrences(of: "\\u0026", with: "&")
+            .replacingOccurrences(of: "&amp;", with: "&")
         // 先找 mp4 直链（h264 优先，清晰度高优先），没有再找 m3u8
         let patterns = [
             "https://[^\"' ]+\\.h264\\.mp4[^\"' ]*",

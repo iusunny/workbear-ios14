@@ -28,6 +28,10 @@ final class ImageLoader {
         if isServeo(url) {
             req.setValue("true", forHTTPHeaderField: "serveo-skip-browser-warning")
         }
+        // xhamster CDN 直链下载/探大小也要 Referer+浏览器 UA，不然被拒
+        for (k, v) in WBVideoLinkResolver.playbackHeaders(for: url) {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
         if let base = URL(string: APIClient.shared.baseURLString),
            url.host == base.host,
            let t = APIClient.shared.token, !t.isEmpty {

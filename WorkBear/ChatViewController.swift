@@ -708,6 +708,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                     video.kind = "video"
                     video.mime = "video/mp4"
                     video.url = direct
+                    video.pageUrl = res.url   // 直链过期/播失败时回原页现抓新的
                     if !video.name.hasSuffix(".mp4") { video.name += ".mp4" }
                     let viewer = MediaViewerViewController(resources: [video], startIndex: 0)
                     viewer.modalPresentationStyle = .fullScreen
