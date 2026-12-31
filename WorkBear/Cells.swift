@@ -395,19 +395,19 @@ final class EmployeeCell: UITableViewCell {
         selectionStyle = .default
         backgroundColor = .clear
 
-        avatarView.layer.cornerRadius = 8
+        avatarView.layer.cornerRadius = 18
         avatarView.layer.masksToBounds = true
         avatarView.contentMode = .scaleAspectFill
         avatarView.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(avatarView)
 
-        statusDot.layer.cornerRadius = 6
+        statusDot.layer.cornerRadius = 5
         statusDot.layer.borderWidth = 2
         statusDot.layer.borderColor = UIColor.white.cgColor
         statusDot.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(statusDot)
 
-        nameLabel.font = UIFont.boldSystemFont(ofSize: 16)
+        nameLabel.font = UIFont.boldSystemFont(ofSize: 15)
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(nameLabel)
 
@@ -416,7 +416,7 @@ final class EmployeeCell: UITableViewCell {
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(statusLabel)
 
-        quotaLabel.font = UIFont.systemFont(ofSize: 12)
+        quotaLabel.font = UIFont.systemFont(ofSize: 11)
         quotaLabel.textColor = UIColor.darkGray
         quotaLabel.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(quotaLabel)
@@ -424,7 +424,7 @@ final class EmployeeCell: UITableViewCell {
         progressView.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(progressView)
 
-        extraLabel.font = UIFont.systemFont(ofSize: 12)
+        extraLabel.font = UIFont.systemFont(ofSize: 11)
         extraLabel.textColor = UIColor.darkGray
         extraLabel.numberOfLines = 0
         extraLabel.lineBreakMode = .byWordWrapping
@@ -435,17 +435,17 @@ final class EmployeeCell: UITableViewCell {
 
         NSLayoutConstraint.activate([
             avatarView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 12),
-            avatarView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 12),
-            avatarView.widthAnchor.constraint(equalToConstant: 44),
-            avatarView.heightAnchor.constraint(equalToConstant: 44),
+            avatarView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            avatarView.widthAnchor.constraint(equalToConstant: 36),
+            avatarView.heightAnchor.constraint(equalToConstant: 36),
 
             statusDot.trailingAnchor.constraint(equalTo: avatarView.trailingAnchor, constant: 3),
             statusDot.bottomAnchor.constraint(equalTo: avatarView.bottomAnchor, constant: 3),
-            statusDot.widthAnchor.constraint(equalToConstant: 12),
-            statusDot.heightAnchor.constraint(equalToConstant: 12),
+            statusDot.widthAnchor.constraint(equalToConstant: 10),
+            statusDot.heightAnchor.constraint(equalToConstant: 10),
 
             nameLabel.leadingAnchor.constraint(equalTo: avatarView.trailingAnchor, constant: 10),
-            nameLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 10),
+            nameLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 7),
             nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: statusLabel.leadingAnchor, constant: -6),
 
             statusLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
@@ -453,18 +453,18 @@ final class EmployeeCell: UITableViewCell {
             statusLabel.widthAnchor.constraint(equalToConstant: 86),
 
             quotaLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
-            quotaLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 3),
+            quotaLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 2),
             quotaLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
 
             progressView.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
-            progressView.topAnchor.constraint(equalTo: quotaLabel.bottomAnchor, constant: 5),
+            progressView.topAnchor.constraint(equalTo: quotaLabel.bottomAnchor, constant: 4),
             progressView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
-            progressView.heightAnchor.constraint(equalToConstant: 5),
+            progressView.heightAnchor.constraint(equalToConstant: 4),
 
             extraLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
-            extraLabel.topAnchor.constraint(equalTo: progressView.bottomAnchor, constant: 5),
+            extraLabel.topAnchor.constraint(equalTo: progressView.bottomAnchor, constant: 4),
             extraLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
-            extraLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -10)
+            extraLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -7)
         ])
     }
 
@@ -484,7 +484,7 @@ final class EmployeeCell: UITableViewCell {
         statusDot.backgroundColor = dotColor
         statusLabel.textColor = dotColor
         avatarView.wbLoad(urlString: employee.avatarURL,
-                          placeholder: wbAvatarPlaceholder(name: employee.name, size: 88))
+                          placeholder: wbAvatarPlaceholder(name: employee.name, size: 72))
 
         if let pct = employee.quotaWeekPct {
             var text = "周额度已用 \(Int(pct.rounded()))%"
