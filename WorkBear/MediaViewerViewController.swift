@@ -42,6 +42,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     private var activeVideoIndex: Int? = nil
     private var statusObservation: NSKeyValueObservation? = nil
     private var playbackRetriedWithoutHeaders = false
+    private var autoRefreshAsked = Set<String>()   // 播失败自动喊员工换链，每条只喊一次
     private var rateObservation: NSKeyValueObservation? = nil
 
     init(resources: [WBResource], startIndex: Int) {
@@ -434,7 +435,18 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
                     let err = item.error ?? self.activePlayer?.error
                     let msg = err.map { "\($0.localizedDescription)（\(($0 as NSError).domain) \(($0 as NSError).code)）" }
                         ?? "未知错误"
-                    self.showPlaybackError(index: index, message: msg)
+                    // 隧道链接断了播不了：自动喊员工换新链，换好 resourceUpdated
+                    // 会原位更新并自动播，老板不用点刷新、不会下载
+                    let res = self.resources[index]
+                    if !res.id.isEmpty, !self.autoRefreshAsked.contains(res.id),
+                       res.url.contains("serveousercontent") || res.url.contains("pinggy") {
+                        self.autoRefreshAsked.insert(res.id)
+                        DownloadManager.shared.refreshOnly(resource: res)
+                        self.showPlaybackError(index: index,
+                            message: msg + "\n链接断了，已喊员工换新链，换好自动播")
+                    } else {
+                        self.showPlaybackError(index: index, message: msg)
+                    }
                 default:
                     break
                 }

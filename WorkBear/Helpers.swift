@@ -147,3 +147,60 @@ func wbAvatarJPEGData(_ image: UIImage) -> Data? {
     }
     return resized.jpegData(compressionQuality: 0.85)
 }
+
+// MARK: - 网上视频页现抓直链（xhamster 等）
+// 原站直链带过期时间和 IP 绑定，员工贴的直链过一会就播不了。
+// 点卡时手机自己用桌面版页面现抓一条新的，IP 对得上，App 里直接播；
+// 抓不到才打开原站。每次点都现抓，不存旧直链。
+enum WBVideoLinkResolver {
+    static func resolve(pageURL: String, completion: @escaping (String?) -> Void) {
+        guard let url = URL(string: pageURL) else { completion(nil); return }
+        var req = URLRequest(url: url, timeoutInterval: 20)
+        // 桌面版 UA 才能拿到带直链的完整页面，手机版只有年龄墙
+        req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+                     forHTTPHeaderField: "User-Agent")
+        req.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            var found: String? = nil
+            if let data = data, let html = String(data: data, encoding: .utf8) {
+                found = extract(from: html)
+            }
+            DispatchQueue.main.async { completion(found) }
+        }.resume()
+    }
+
+    static func extract(from html: String) -> String? {
+        let text = html.replacingOccurrences(of: "\\/", with: "/")
+        // 先找 mp4 直链（h264 优先，清晰度高优先），没有再找 m3u8
+        let patterns = [
+            "https://[^\"' ]+\\.h264\\.mp4[^\"' ]*",
+            "https://[^\"' ]+\\.mp4[^\"' ]*",
+            "https://[^\"' ]+\\.m3u8[^\"' ]*",
+        ]
+        for (pi, pattern) in patterns.enumerated() {
+            guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
+            let ns = text as NSString
+            var candidates: [String] = []
+            for m in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+                let u = ns.substring(with: m.range)
+                // 封面预览小视频不要
+                if u.contains("thumb") { continue }
+                if pi < 2 && !(u.contains("xhcdn") || u.contains("ahcdn")
+                                || u.contains("/videos/") || u.contains("video")) { continue }
+                if !candidates.contains(u) { candidates.append(u) }
+            }
+            if candidates.isEmpty { continue }
+            // 清晰度高的排前面：720 > 480 > 240 > 144
+            func score(_ u: String) -> Int {
+                if u.contains("720p") { return 4 }
+                if u.contains("480p") { return 3 }
+                if u.contains("240p") { return 2 }
+                if u.contains("144p") { return 1 }
+                return 0
+            }
+            candidates.sort { score($0) > score($1) }
+            return candidates.first
+        }
+        return nil
+    }
+}

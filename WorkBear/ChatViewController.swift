@@ -698,9 +698,27 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         }
         switch res.mediaKind {
         case "link":
-            // 网上视频页：打开原站看（App 里播不了网页）
-            if let url = URL(string: res.url) {
-                UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            // 网上视频页（xhamster 等）：直链会过期，点卡时现抓一条新的
+            // 在 App 里播；抓不到才打开原站看
+            wbToast("正在抓新直链…")
+            WBVideoLinkResolver.resolve(pageURL: res.url) { [weak self] direct in
+                guard let self = self else { return }
+                if let direct = direct, !direct.isEmpty {
+                    var video = res
+                    video.kind = "video"
+                    video.mime = "video/mp4"
+                    video.url = direct
+                    if !video.name.hasSuffix(".mp4") { video.name += ".mp4" }
+                    let viewer = MediaViewerViewController(resources: [video], startIndex: 0)
+                    viewer.modalPresentationStyle = .fullScreen
+                    self.view.endEditing(true)
+                    var top: UIViewController = self
+                    while let presented = top.presentedViewController { top = presented }
+                    top.present(viewer, animated: true, completion: nil)
+                } else if let url = URL(string: res.url) {
+                    self.wbToast("直链没抓到，去原站看")
+                    UIApplication.shared.open(url, options: [:], completionHandler: nil)
+                }
             }
         case "image", "video":
             // 把当前聊天里所有图片/视频串起来，左右滑上下页
