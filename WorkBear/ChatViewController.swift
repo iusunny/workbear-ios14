@@ -17,6 +17,8 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private var pollStopped = false
     private var quoteMessage: Message?
     private var didInitialLoad = false
+    private var loadingOlder = false
+    private var hasMoreOlder = true
     private var createTaskOn = false
 
     private let tableView = UITableView()
@@ -189,6 +191,37 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         let hasMany = messages.count > 8
         toTopButton.isHidden = !hasMany || nearTop
         toBottomButton.isHidden = !hasMany || nearBottom
+        // 滑到顶自动往前翻一页旧历史：以前只拉最新100条，旧员工和老板
+        // 之前说的话全被挤没了，看起来只有胖子在说话。
+        if didInitialLoad && scrollView.contentOffset.y < 300 {
+            loadOlder()
+        }
+    }
+
+    /// 往前翻旧历史（before=当前最旧一条id），插到前面并保持看的位置不跳。
+    private func loadOlder() {
+        guard !loadingOlder, hasMoreOlder,
+              let oldest = messages.compactMap({ Int64($0.id) }).min(), oldest > 1
+        else { return }
+        loadingOlder = true
+        let oldHeight = tableView.contentSize.height
+        let oldOffset = tableView.contentOffset.y
+        APIClient.shared.fetchMessages(channel: channel, since: "", limit: 200,
+                                       before: String(oldest)) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.loadingOlder = false
+                guard case .success(let list) = result else { return }
+                if list.count < 200 { self.hasMoreOlder = false }
+                let added = self.merge(list)
+                guard added > 0 else { self.hasMoreOlder = false; return }
+                self.tableView.reloadData()
+                self.tableView.layoutIfNeeded()
+                let delta = self.tableView.contentSize.height - oldHeight
+                self.tableView.setContentOffset(
+                    CGPoint(x: 0, y: oldOffset + delta), animated: false)
+            }
+        }
     }
 
     private func buildInputBar() {
@@ -449,9 +482,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     // MARK: - 收消息
 
     private func loadInitial() {
-        // before 传最大值 = 只要最新 100 条。以前不带 before，服务器按 id 正序给最旧 100 条，
+        // before 传最大值 = 最新 300 条，往上滑再一页页翻旧的。以前只给最新100条，
         // 长轮询再一批批往后补，看起来就是一打开从头开始滚。
-        APIClient.shared.fetchMessages(channel: channel, since: "", limit: 100,
+        APIClient.shared.fetchMessages(channel: channel, since: "", limit: 300,
                                        before: String(Int64.max)) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -513,7 +546,8 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private func merge(_ list: [Message]) -> Int {
         var added = 0
         for msg in list {
-            if !msg.id.isEmpty {
+            // 只许往前走：翻旧页时 id 更小，不能把长轮询的 since 倒回去
+            if let n = Int64(msg.id), n > (Int64(lastSeenId) ?? 0) {
                 lastSeenId = msg.id
             }
             if msg.kind == "resource_update" {

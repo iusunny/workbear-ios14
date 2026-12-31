@@ -66,10 +66,11 @@ final class DownloadManager: NSObject {
 
     private override init() {
         super.init()
-        let cfg = URLSessionConfiguration.background(withIdentifier: "com.workbear.app.downloads")
-        cfg.sessionSendsLaunchEvents = true
-        cfg.isDiscretionary = false
+        // 前台会话：巨魔未签名 App 的后台下载会话经常根本不跑（点下载没动静/
+        // 未知错误），前台会话只要 App 开着就稳下，暂停续传照样能用。
+        let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 120
+        cfg.timeoutIntervalForResource = 6 * 3600
         cfg.allowsCellularAccess = true
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
         loadItems()
@@ -159,10 +160,12 @@ final class DownloadManager: NSObject {
                     self.notice("「\(existing.name)」已经下完了，在下载列表里")
                     return
                 }
-                if existing.state == "downloading" || existing.state == "queued" {
+                if (existing.state == "downloading" || existing.state == "queued")
+                    && self.activeItemId == existing.id {
                     self.notice("「\(existing.name)」已经在下载列表里排着了")
                     return
                 }
+                // 标着下载中/排队但其实没任务在跑（卡住了）：往下走重新排队自愈
                 // 失败/暂停/等换链的：更新链接重新排队
                 if let idx = self.items.firstIndex(where: { $0.id == existing.id }) {
                     if !resource.url.isEmpty && resource.url != self.items[idx].url {
@@ -233,8 +236,8 @@ final class DownloadManager: NSObject {
     func resume(itemId: String) {
         DispatchQueue.main.async {
             guard let idx = self.items.firstIndex(where: { $0.id == itemId }) else { return }
-            if self.items[idx].state == "paused" || self.items[idx].state == "failed"
-                || self.items[idx].state == "waiting" {
+            if self.items[idx].state != "done"
+                && self.activeItemId != itemId {
                 self.items[idx].state = "queued"
                 self.items[idx].errorText = nil
                 self.saveAndNotify()
@@ -560,7 +563,28 @@ extension DownloadManager: URLSessionDownloadDelegate {
                 return
             }
         }
-        // 系统给了 resumeData 就存下来，下次续传
+        // 失败先清断点自动从头重试一次（隧道链接/校验头对不上最常见），
+        // 重试过还失败才报真实原因。用 errorText 标记重试过，防死循环。
+        let alreadyRetried = items.first(where: { $0.id == itemId })?.errorText == "auto-retry"
+        if !alreadyRetried {
+            try? FileManager.default.removeItem(at: resumeDataURL(itemId: itemId))
+            DispatchQueue.main.async {
+                if self.activeItemId == itemId {
+                    self.activeTask = nil
+                    self.activeItemId = nil
+                }
+                if let idx = self.items.firstIndex(where: { $0.id == itemId }),
+                   self.items[idx].state == "downloading" {
+                    self.items[idx].state = "queued"
+                    self.items[idx].progress = 0
+                    self.items[idx].errorText = "auto-retry"
+                    self.saveAndNotify()
+                    self.notice("「\(self.items[idx].name)」下载断了，自动重新下载")
+                }
+                self.pumpQueue()
+            }
+            return
+        }
         if let data = ns.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
             try? data.write(to: resumeDataURL(itemId: itemId))
         }
