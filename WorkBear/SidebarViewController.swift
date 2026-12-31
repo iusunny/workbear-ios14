@@ -1,11 +1,9 @@
 import UIKit
 
-/// 左边栏：上面入口（群聊/下载列表/看板/规则/设置），下面员工卡片一排排。
-/// 点员工进 DM。员工忙闲颜色靠 EmployeeStore 定时刷新自动变。
+/// 左边栏定版：顶部群聊入口，中间员工卡片往下滑（周额/额外X亿/视频✅❌完整），
+/// 下载/看板/规则/设置固定底部一排。长按员工卡片换头像，点员工进 DM。
 final class SidebarViewController: UIViewController, UITableViewDataSource, UITableViewDelegate,
     UIImagePickerControllerDelegate, UINavigationControllerDelegate {
-
-    private var avatarTargetName: String? = nil   // 正在给谁换头像
 
     var onSelectGroup: (() -> Void)?
     var onSelectEmployee: ((Employee) -> Void)?
@@ -14,19 +12,15 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
     var onSelectRules: (() -> Void)?
     var onSelectSettings: (() -> Void)?
 
+    private var avatarTargetName: String? = nil
     private let tableView = UITableView()
-    private let menuItems: [(title: String, icon: String)] = [
-        ("群聊", "person.3.fill"),
-        ("下载列表", "arrow.down.circle.fill"),
-        ("看板", "list.bullet.rectangle"),
-        ("规则", "book.fill"),
-        ("设置", "gearshape.fill")
-    ]
+    private let groupSubLabel = UILabel()
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = UIColor(red: 0.97, green: 0.97, blue: 0.97, alpha: 1)
 
+        // ---- 顶部：形象 + 群聊入口 ----
         let header = UIView()
         header.backgroundColor = WBColor.accent
         header.translatesAutoresizingMaskIntoConstraints = false
@@ -53,6 +47,43 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
         subLabel.translatesAutoresizingMaskIntoConstraints = false
         header.addSubview(subLabel)
 
+        // 群聊大入口
+        let groupButton = UIButton(type: .system)
+        groupButton.backgroundColor = .white
+        groupButton.layer.cornerRadius = 12
+        groupButton.layer.shadowColor = UIColor.black.cgColor
+        groupButton.layer.shadowOpacity = 0.08
+        groupButton.layer.shadowOffset = CGSize(width: 0, height: 1)
+        groupButton.layer.shadowRadius = 3
+        groupButton.translatesAutoresizingMaskIntoConstraints = false
+        groupButton.addTarget(self, action: #selector(groupTapped), for: .touchUpInside)
+        view.addSubview(groupButton)
+
+        let groupIcon = UIImageView(image: UIImage(systemName: "person.3.fill"))
+        groupIcon.tintColor = WBColor.accent
+        groupIcon.contentMode = .scaleAspectFit
+        groupIcon.translatesAutoresizingMaskIntoConstraints = false
+        groupButton.addSubview(groupIcon)
+
+        let groupTitle = UILabel()
+        groupTitle.text = "群聊"
+        groupTitle.font = UIFont.boldSystemFont(ofSize: 18)
+        groupTitle.textColor = .black
+        groupTitle.translatesAutoresizingMaskIntoConstraints = false
+        groupButton.addSubview(groupTitle)
+
+        groupSubLabel.font = UIFont.systemFont(ofSize: 12)
+        groupSubLabel.textColor = UIColor.gray
+        groupSubLabel.translatesAutoresizingMaskIntoConstraints = false
+        groupButton.addSubview(groupSubLabel)
+
+        let groupArrow = UIImageView(image: UIImage(systemName: "chevron.right"))
+        groupArrow.tintColor = UIColor.lightGray
+        groupArrow.contentMode = .scaleAspectFit
+        groupArrow.translatesAutoresizingMaskIntoConstraints = false
+        groupButton.addSubview(groupArrow)
+
+        // ---- 中间：员工卡片往下滑 ----
         tableView.dataSource = self
         tableView.delegate = self
         tableView.backgroundColor = .clear
@@ -68,6 +99,52 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
         let refresh = UIRefreshControl()
         refresh.addTarget(self, action: #selector(pulledToRefresh(_:)), for: .valueChanged)
         tableView.refreshControl = refresh
+
+        // ---- 底部固定一排：下载 / 看板 / 规则 / 设置 ----
+        let bottomBar = UIView()
+        bottomBar.backgroundColor = .white
+        bottomBar.layer.shadowColor = UIColor.black.cgColor
+        bottomBar.layer.shadowOpacity = 0.08
+        bottomBar.layer.shadowOffset = CGSize(width: 0, height: -1)
+        bottomBar.layer.shadowRadius = 3
+        bottomBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(bottomBar)
+
+        let bottomItems: [(title: String, icon: String, action: Selector)] = [
+            ("下载", "arrow.down.circle.fill", #selector(downloadsTapped)),
+            ("看板", "list.bullet.rectangle.fill", #selector(boardTapped)),
+            ("规则", "book.fill", #selector(rulesTapped)),
+            ("设置", "gearshape.fill", #selector(settingsTapped))
+        ]
+        var lastButton: UIButton? = nil
+        for item in bottomItems {
+            let b = UIButton(type: .system)
+            b.setImage(UIImage(systemName: item.icon), for: .normal)
+            b.setTitle(item.title, for: .normal)
+            b.titleLabel?.font = UIFont.systemFont(ofSize: 12)
+            b.tintColor = WBColor.accent
+            b.setTitleColor(UIColor.darkGray, for: .normal)
+            // 图标在上、文字在下
+            b.titleEdgeInsets = UIEdgeInsets(top: 30, left: -24, bottom: 0, right: 0)
+            b.imageEdgeInsets = UIEdgeInsets(top: -16, left: 0, bottom: 0, right: -30)
+            b.addTarget(self, action: item.action, for: .touchUpInside)
+            b.translatesAutoresizingMaskIntoConstraints = false
+            bottomBar.addSubview(b)
+            if let last = lastButton {
+                NSLayoutConstraint.activate([
+                    b.leadingAnchor.constraint(equalTo: last.trailingAnchor),
+                    b.widthAnchor.constraint(equalTo: last.widthAnchor)
+                ])
+            } else {
+                b.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor).isActive = true
+            }
+            NSLayoutConstraint.activate([
+                b.topAnchor.constraint(equalTo: bottomBar.topAnchor),
+                b.bottomAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.bottomAnchor)
+            ])
+            lastButton = b
+        }
+        lastButton?.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor).isActive = true
 
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: view.topAnchor),
@@ -87,20 +164,64 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
             subLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
             subLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
 
-            tableView.topAnchor.constraint(equalTo: header.bottomAnchor),
+            groupButton.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 10),
+            groupButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            groupButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            groupButton.heightAnchor.constraint(equalToConstant: 58),
+
+            groupIcon.leadingAnchor.constraint(equalTo: groupButton.leadingAnchor, constant: 14),
+            groupIcon.centerYAnchor.constraint(equalTo: groupButton.centerYAnchor),
+            groupIcon.widthAnchor.constraint(equalToConstant: 30),
+            groupIcon.heightAnchor.constraint(equalToConstant: 30),
+
+            groupTitle.leadingAnchor.constraint(equalTo: groupIcon.trailingAnchor, constant: 12),
+            groupTitle.bottomAnchor.constraint(equalTo: groupButton.centerYAnchor, constant: 1),
+
+            groupSubLabel.leadingAnchor.constraint(equalTo: groupTitle.leadingAnchor),
+            groupSubLabel.topAnchor.constraint(equalTo: groupTitle.bottomAnchor, constant: 1),
+
+            groupArrow.trailingAnchor.constraint(equalTo: groupButton.trailingAnchor, constant: -14),
+            groupArrow.centerYAnchor.constraint(equalTo: groupButton.centerYAnchor),
+            groupArrow.widthAnchor.constraint(equalToConstant: 14),
+            groupArrow.heightAnchor.constraint(equalToConstant: 20),
+
+            tableView.topAnchor.constraint(equalTo: groupButton.bottomAnchor, constant: 6),
             tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            tableView.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
+
+            bottomBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bottomBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bottomBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            bottomBar.heightAnchor.constraint(equalToConstant: 74)
         ])
 
         NotificationCenter.default.addObserver(
             self, selector: #selector(employeesUpdated),
             name: .wbEmployeesUpdated, object: nil)
+        updateGroupSub()
     }
+
+    private func updateGroupSub() {
+        let employees = EmployeeStore.shared.employees
+        let online = employees.filter { $0.online && !$0.busy }.count
+        let busy = employees.filter { $0.busy }.count
+        let offline = employees.count - online - busy
+        groupSubLabel.text = employees.isEmpty
+            ? "员工都在群里"
+            : "在线 \(online) · 忙碌 \(busy) · 离线 \(offline)"
+    }
+
+    @objc private func groupTapped() { onSelectGroup?() }
+    @objc private func downloadsTapped() { onSelectDownloads?() }
+    @objc private func boardTapped() { onSelectBoard?() }
+    @objc private func rulesTapped() { onSelectRules?() }
+    @objc private func settingsTapped() { onSelectSettings?() }
 
     @objc private func employeesUpdated() {
         tableView.reloadData()
         tableView.refreshControl?.endRefreshing()
+        updateGroupSub()
     }
 
     @objc private func pulledToRefresh(_ sender: UIRefreshControl) {
@@ -110,40 +231,25 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
         }
     }
 
-    func numberOfSections(in tableView: UITableView) -> Int { return 2 }
-
     func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-        return section == 0 ? nil : "员工（\(EmployeeStore.shared.employees.count)）"
+        return "员工（\(EmployeeStore.shared.employees.count)）"
     }
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        if section == 0 { return menuItems.count }
         return max(EmployeeStore.shared.employees.count, 1)
     }
 
     func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
-        if indexPath.section == 0 { return 50 }
         if EmployeeStore.shared.employees.isEmpty { return 60 }
         return UITableView.automaticDimension
     }
 
     func tableView(_ tableView: UITableView,
                    estimatedHeightForRowAt indexPath: IndexPath) -> CGFloat {
-        return indexPath.section == 0 ? 50 : 96
+        return 96
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        if indexPath.section == 0 {
-            let cell = tableView.dequeueReusableCell(withIdentifier: "MenuCell", for: indexPath)
-            let item = menuItems[indexPath.row]
-            cell.textLabel?.text = item.title
-            cell.textLabel?.font = UIFont.systemFont(ofSize: 16)
-            cell.imageView?.image = UIImage(systemName: item.icon)
-            cell.imageView?.tintColor = WBColor.accent
-            cell.accessoryType = .disclosureIndicator
-            cell.backgroundColor = .clear
-            return cell
-        }
         let employees = EmployeeStore.shared.employees
         if employees.isEmpty {
             let cell = tableView.dequeueReusableCell(withIdentifier: "MenuCell", for: indexPath)
@@ -164,16 +270,6 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        if indexPath.section == 0 {
-            switch indexPath.row {
-            case 0: onSelectGroup?()
-            case 1: onSelectDownloads?()
-            case 2: onSelectBoard?()
-            case 3: onSelectRules?()
-            default: onSelectSettings?()
-            }
-            return
-        }
         let employees = EmployeeStore.shared.employees
         guard indexPath.row < employees.count else { return }
         onSelectEmployee?(employees[indexPath.row])
@@ -185,7 +281,7 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
         guard gesture.state == .began else { return }
         let point = gesture.location(in: tableView)
         guard let indexPath = tableView.indexPathForRow(at: point),
-              indexPath.section == 1 else { return }
+              indexPath.section == 0 else { return }
         let employees = EmployeeStore.shared.employees
         guard indexPath.row < employees.count else { return }
         let employee = employees[indexPath.row]

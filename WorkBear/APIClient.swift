@@ -343,6 +343,18 @@ final class APIClient {
         }
     }
 
+    /// 编辑规则；push=true 时服务器把全文发到群里（老板签名）
+    func updateRule(id: String, text: String, push: Bool,
+                    completion: @escaping (Result<Void, APIError>) -> Void) {
+        let body: [String: Any] = ["id": Int(id) ?? id, "text": text, "push": push]
+        raw(path: "/api/rules/update", method: "POST", body: body) { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success: completion(.success(()))
+            }
+        }
+    }
+
     // MARK: - 资源 / 上传 / 导出
 
     func createResource(name: String, kind: String, url: String, size: Int64, mime: String,

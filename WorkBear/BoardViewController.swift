@@ -2,9 +2,15 @@ import UIKit
 
 /// 看板：按「进行中 / 已完成」分组。进行中置顶、卡片突出；
 /// 已完成默认折叠、灰显，点头部展开。点卡片看详情，右上角新建。
-final class BoardViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
+final class BoardViewController: UIViewController, UITableViewDataSource, UITableViewDelegate,
+    UIScrollViewDelegate {
 
     private let tableView = UITableView()
+    private let statsStack = UIStackView()
+    private var statLabels: [UILabel] = []          // 进行中/已完成/卡住 大数字
+    private let employeeScroll = UIScrollView()
+    private let employeePageControl = UIPageControl()
+    private var employeeGridBuiltWidth: CGFloat = 0
     private var activeTasks: [BoardTask] = []     // 进行中 + 待办 + 失败（没结束的）
     private var finishedTasks: [BoardTask] = []   // 已完成 + 已取消
     private var finishedExpanded = false          // 已完成默认折叠
@@ -17,6 +23,9 @@ final class BoardViewController: UIViewController, UITableViewDataSource, UITabl
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             barButtonSystemItem: .add, target: self, action: #selector(newTaskTapped))
 
+        buildStatsHeader()
+        buildEmployeeGrid()
+
         tableView.dataSource = self
         tableView.delegate = self
         tableView.backgroundColor = .clear
@@ -24,11 +33,265 @@ final class BoardViewController: UIViewController, UITableViewDataSource, UITabl
         tableView.register(BoardCell.self, forCellReuseIdentifier: BoardCell.reuseId)
         tableView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tableView)
-        tableView.wbPin(to: view)
+        NSLayoutConstraint.activate([
+            tableView.topAnchor.constraint(equalTo: employeePageControl.bottomAnchor, constant: 2),
+            tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(employeesUpdated),
+            name: .wbEmployeesUpdated, object: nil)
 
         let refresh = UIRefreshControl()
         refresh.addTarget(self, action: #selector(pulledToRefresh), for: .valueChanged)
         tableView.refreshControl = refresh
+    }
+
+    // MARK: - 顶部大数字 + 员工状态 3x3
+
+    /// 卡住 = 失败，或没结束但派了超过 48 小时还没完
+    static func isStuck(_ task: BoardTask) -> Bool {
+        if task.statusText == "失败" { return true }
+        if task.isFinished || task.createdTs <= 0 { return false }
+        return Date().timeIntervalSince1970 - task.createdTs > 48 * 3600
+    }
+
+    private func buildStatsHeader() {
+        statsStack.axis = .horizontal
+        statsStack.distribution = .fillEqually
+        statsStack.spacing = 10
+        statsStack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(statsStack)
+        NSLayoutConstraint.activate([
+            statsStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            statsStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            statsStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            statsStack.heightAnchor.constraint(equalToConstant: 82)
+        ])
+        let tiles: [(title: String, color: UIColor, action: Selector)] = [
+            ("进行中", WBColor.busy, #selector(statActiveTapped)),
+            ("已完成", WBColor.online, #selector(statFinishedTapped)),
+            ("卡住", WBColor.danger, #selector(statStuckTapped))
+        ]
+        for tile in tiles {
+            let card = UIView()
+            card.backgroundColor = .white
+            card.layer.cornerRadius = 14
+            card.layer.shadowColor = UIColor.black.cgColor
+            card.layer.shadowOpacity = 0.08
+            card.layer.shadowOffset = CGSize(width: 0, height: 1)
+            card.layer.shadowRadius = 3
+            card.addGestureRecognizer(UITapGestureRecognizer(target: self, action: tile.action))
+
+            let number = UILabel()
+            number.text = "0"
+            number.font = UIFont.boldSystemFont(ofSize: 34)
+            number.textColor = tile.color
+            number.textAlignment = .center
+            number.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(number)
+            statLabels.append(number)
+
+            let label = UILabel()
+            label.text = tile.title
+            label.font = UIFont.boldSystemFont(ofSize: 14)
+            label.textColor = UIColor.darkGray
+            label.textAlignment = .center
+            label.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(label)
+
+            NSLayoutConstraint.activate([
+                number.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
+                number.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+                number.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+                label.topAnchor.constraint(equalTo: number.bottomAnchor, constant: 1),
+                label.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+                label.trailingAnchor.constraint(equalTo: card.trailingAnchor)
+            ])
+            statsStack.addArrangedSubview(card)
+        }
+    }
+
+    private func buildEmployeeGrid() {
+        let title = UILabel()
+        title.text = "员工状态"
+        title.font = UIFont.boldSystemFont(ofSize: 16)
+        title.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(title)
+
+        employeeScroll.isPagingEnabled = true
+        employeeScroll.showsHorizontalScrollIndicator = false
+        employeeScroll.delegate = self
+        employeeScroll.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(employeeScroll)
+
+        employeePageControl.pageIndicatorTintColor = UIColor.lightGray
+        employeePageControl.currentPageIndicatorTintColor = WBColor.accent
+        employeePageControl.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(employeePageControl)
+
+        NSLayoutConstraint.activate([
+            title.topAnchor.constraint(equalTo: statsStack.bottomAnchor, constant: 14),
+            title.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+
+            employeeScroll.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 6),
+            employeeScroll.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            employeeScroll.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            employeeScroll.heightAnchor.constraint(equalToConstant: 198),
+
+            employeePageControl.topAnchor.constraint(equalTo: employeeScroll.bottomAnchor),
+            employeePageControl.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            employeePageControl.heightAnchor.constraint(equalToConstant: 20)
+        ])
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let w = employeeScroll.bounds.width
+        if w > 0 && abs(w - employeeGridBuiltWidth) > 1 {
+            employeeGridBuiltWidth = w
+            rebuildEmployeeGrid()
+        }
+    }
+
+    @objc private func employeesUpdated() {
+        employeeGridBuiltWidth = 0
+        view.setNeedsLayout()
+    }
+
+    /// 员工状态 3x3 一页最多 9 个，多了左右滑分页，小圆点指示
+    private func rebuildEmployeeGrid() {
+        employeeScroll.subviews.forEach { $0.removeFromSuperview() }
+        let employees = EmployeeStore.shared.employees
+        let pageW = employeeScroll.bounds.width
+        let pageH = employeeScroll.bounds.height
+        guard pageW > 0 else { return }
+        let pages = max(1, Int(ceil(Double(employees.count) / 9.0)))
+        employeePageControl.numberOfPages = pages
+        employeePageControl.isHidden = pages <= 1
+        employeeScroll.contentSize = CGSize(width: pageW * CGFloat(pages), height: pageH)
+
+        let gap: CGFloat = 8
+        let cellW = (pageW - gap * 2) / 3
+        let cellH = (pageH - gap * 2) / 3
+        for (i, employee) in employees.enumerated() {
+            let page = i / 9
+            let slot = i % 9
+            let col = slot % 3
+            let row = slot / 3
+            let x = CGFloat(page) * pageW + CGFloat(col) * (cellW + gap)
+            let y = CGFloat(row) * (cellH + gap)
+            let card = UIButton(type: .system)
+            card.frame = CGRect(x: x, y: y, width: cellW, height: cellH)
+            card.backgroundColor = .white
+            card.layer.cornerRadius = 12
+            card.tag = i
+            card.addTarget(self, action: #selector(employeeCardTapped(_:)), for: .touchUpInside)
+            employeeScroll.addSubview(card)
+
+            let avatar = UIImageView()
+            avatar.frame = CGRect(x: 10, y: 8, width: 34, height: 34)
+            avatar.layer.cornerRadius = 8
+            avatar.layer.masksToBounds = true
+            avatar.contentMode = .scaleAspectFill
+            avatar.wbLoad(urlString: employee.avatarURL,
+                          placeholder: wbAvatarPlaceholder(name: employee.name, size: 68))
+            avatar.isUserInteractionEnabled = false
+            card.addSubview(avatar)
+
+            let dot = UIView()
+            dot.frame = CGRect(x: 38, y: 36, width: 11, height: 11)
+            dot.layer.cornerRadius = 5.5
+            dot.layer.borderWidth = 2
+            dot.layer.borderColor = UIColor.white.cgColor
+            dot.backgroundColor = employee.busy ? WBColor.busy
+                : (employee.online ? WBColor.online : WBColor.offline)
+            dot.isUserInteractionEnabled = false
+            card.addSubview(dot)
+
+            let name = UILabel()
+            name.frame = CGRect(x: 50, y: 8, width: cellW - 56, height: 20)
+            name.text = employee.name
+            name.font = UIFont.boldSystemFont(ofSize: 15)
+            name.textColor = .black
+            name.isUserInteractionEnabled = false
+            card.addSubview(name)
+
+            let status = UILabel()
+            status.frame = CGRect(x: 50, y: 28, width: cellW - 56, height: 16)
+            status.text = employee.statusText
+            status.font = UIFont.systemFont(ofSize: 12)
+            status.textColor = dot.backgroundColor
+            status.isUserInteractionEnabled = false
+            card.addSubview(status)
+
+            let quota = UILabel()
+            quota.frame = CGRect(x: 10, y: cellH - 20, width: cellW - 20, height: 16)
+            if let pct = employee.quotaWeekPct {
+                quota.text = "周额已用 \(Int(pct.rounded()))%"
+            } else {
+                quota.text = "周额 —"
+            }
+            quota.font = UIFont.systemFont(ofSize: 12)
+            quota.textColor = UIColor.gray
+            quota.isUserInteractionEnabled = false
+            card.addSubview(quota)
+        }
+        if employees.isEmpty {
+            let label = UILabel()
+            label.frame = CGRect(x: 0, y: 0, width: pageW, height: pageH)
+            label.text = "还没拉到员工状态"
+            label.textAlignment = .center
+            label.textColor = UIColor.gray
+            employeeScroll.addSubview(label)
+        }
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard scrollView === employeeScroll, scrollView.bounds.width > 0 else { return }
+        employeePageControl.currentPage =
+            Int(round(scrollView.contentOffset.x / scrollView.bounds.width))
+    }
+
+    @objc private func employeeCardTapped(_ sender: UIButton) {
+        let employees = EmployeeStore.shared.employees
+        guard sender.tag < employees.count else { return }
+        let employee = employees[sender.tag]
+        let dm = ChatViewController(channel: "dm:" + employee.name,
+                                    title: employee.name, isDM: true)
+        navigationController?.pushViewController(dm, animated: true)
+    }
+
+    @objc private func statActiveTapped() {
+        guard !activeTasks.isEmpty else { return }
+        tableView.scrollToRow(at: IndexPath(row: 0, section: 0), at: .top, animated: true)
+    }
+
+    @objc private func statFinishedTapped() {
+        if !finishedExpanded { toggleFinished() }
+        if !finishedTasks.isEmpty {
+            tableView.scrollToRow(at: IndexPath(row: 0, section: 1), at: .top, animated: true)
+        }
+    }
+
+    @objc private func statStuckTapped() {
+        if let idx = activeTasks.firstIndex(where: { BoardViewController.isStuck($0) }) {
+            tableView.scrollToRow(at: IndexPath(row: idx, section: 0), at: .top, animated: true)
+        } else {
+            wbToast("没有卡住的任务")
+        }
+    }
+
+    private func updateStats() {
+        let stuck = activeTasks.filter { BoardViewController.isStuck($0) }.count
+        let doing = activeTasks.count - stuck
+        let done = finishedTasks.filter { $0.statusText == "已完成" }.count
+        guard statLabels.count == 3 else { return }
+        statLabels[0].text = "\(doing)"
+        statLabels[1].text = "\(done)"
+        statLabels[2].text = "\(stuck)"
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -48,10 +311,11 @@ final class BoardViewController: UIViewController, UITableViewDataSource, UITabl
                     self.loaded = true
                     // 进行中的排最前，其次待办/失败，组内新的在前
                     func rank(_ t: BoardTask) -> Int {
+                        if BoardViewController.isStuck(t) { return 0 }
                         switch t.statusText {
-                        case "进行中": return 0
-                        case "待办": return 1
-                        default: return 2
+                        case "进行中": return 1
+                        case "待办": return 2
+                        default: return 3
                         }
                     }
                     self.activeTasks = list.filter { !$0.isFinished }.sorted {
@@ -61,6 +325,7 @@ final class BoardViewController: UIViewController, UITableViewDataSource, UITabl
                     self.finishedTasks = list.filter { $0.isFinished }.sorted {
                         $0.updatedTs > $1.updatedTs
                     }
+                    self.updateStats()
                     self.tableView.reloadData()
                 case .failure(let e):
                     self.wbToast("拉看板失败：" + e.message)
@@ -269,13 +534,14 @@ final class BoardCell: UITableViewCell {
         }
         metaLabel.text = meta
 
-        statusLabel.text = task.statusText
+        let stuck = BoardViewController.isStuck(task)
+        statusLabel.text = stuck ? "卡住" : task.statusText
         let color: UIColor
-        switch task.statusText {
+        switch stuck ? "卡住" : task.statusText {
         case "进行中": color = WBColor.busy
         case "已完成": color = WBColor.online
         case "已取消": color = UIColor.gray
-        case "失败": color = WBColor.danger
+        case "失败", "卡住": color = WBColor.danger
         default: color = WBColor.accent
         }
         statusLabel.backgroundColor = color
