@@ -235,7 +235,7 @@ final class RuleDetailViewController: UIViewController {
 
     private let rule: RuleItem
     private let textView = UITextView()
-    private var editing = false
+    private var isEditingRule = false
 
     init(rule: RuleItem) {
         self.rule = rule
@@ -297,7 +297,7 @@ final class RuleDetailViewController: UIViewController {
     }
 
     @objc private func editTapped() {
-        editing = true
+        isEditingRule = true
         textView.isEditable = true
         textView.layer.borderWidth = 0.5
         textView.layer.borderColor = UIColor.lightGray.cgColor
@@ -317,7 +317,7 @@ final class RuleDetailViewController: UIViewController {
             wbAlert("规则不能空", "写上内容再保存")
             return
         }
-        if !editing && text == rule.text && !push {
+        if !isEditingRule && text == rule.text && !push {
             wbToast("没改动，不用保存")
             return
         }
