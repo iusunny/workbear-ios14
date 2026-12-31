@@ -21,7 +21,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         var errorButton: UIButton? = nil
     }
 
-    private let resources: [WBResource]
+    private var resources: [WBResource]
     private var currentIndex: Int
 
     private let scrollView = UIScrollView()
@@ -125,6 +125,9 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(playerItemFailed(_:)),
             name: .AVPlayerItemFailedToPlayToEndTime, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(resourceUpdated(_:)),
+            name: .wbResourceUpdated, object: nil)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -182,7 +185,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
 
             let errorButton = UIButton(type: .system)
             errorButton.setTitle(res.isLinkExpired
-                ? "链接失效了\n点右下角下载，喊员工刷新直链"
+                ? "链接失效了\n点这里刷新直链（不会下载）"
                 : "没加载出来\n点这里重试", for: .normal)
             errorButton.titleLabel?.numberOfLines = 0
             errorButton.titleLabel?.textAlignment = .center
@@ -471,7 +474,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         pages[index].playButton?.isHidden = true
         var text = "播放失败：\(message)"
         if res.isLinkExpired {
-            text += "\n链接失效了，点右下角下载喊员工刷新直链"
+            text += "\n链接失效了，点这里刷新直链（不会下载）"
         }
         text += "\n点这里重试"
         pages[index].errorButton?.setTitle(text, for: .normal)
@@ -541,7 +544,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         pageLabel.isHidden = resources.count <= 1
         if currentIndex < resources.count {
             let r = resources[currentIndex]
-            nameLabel.text = r.isLinkExpired ? "链接失效，点下载喊员工刷新直链 · " + r.name : r.name
+            nameLabel.text = r.isLinkExpired ? "链接失效，点中间刷新直链 · " + r.name : r.name
         }
     }
 
@@ -589,9 +592,33 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         }
     }
 
+    /// 员工换好新链接：原位更新这一页，图片重新显示、视频直接播，不下载
+    @objc private func resourceUpdated(_ note: Notification) {
+        guard let res = note.object as? WBResource else { return }
+        for i in resources.indices where resources[i].id == res.id {
+            resources[i].url = res.url
+            if let t = res.thumbUrl { resources[i].thumbUrl = t }
+            if let e = res.expiresAt { resources[i].expiresAt = e }
+            resources[i].expired = res.expired
+            if i == currentIndex {
+                updateLabels()
+                loadPage(i)
+                if resources[i].mediaKind == "video" {
+                    playbackRetriedWithoutHeaders = false
+                    startPlayback(index: i)
+                }
+            }
+        }
+    }
+
     @objc private func retryTapped(_ sender: UIButton) {
         let i = sender.tag
         guard i < resources.count else { return }
+        if resources[i].isLinkExpired {
+            // 只刷新换链显示/播放，不进下载列表
+            DownloadManager.shared.refreshOnly(resource: resources[i])
+            return
+        }
         if resources[i].mediaKind == "video" {
             loadPage(i)
             playbackRetriedWithoutHeaders = false

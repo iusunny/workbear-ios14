@@ -117,6 +117,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         NotificationCenter.default.addObserver(
             self, selector: #selector(downloadNotice(_:)),
             name: .wbDownloadNotice, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(legacyResourceRegistered(_:)),
+            name: .wbLegacyResourceRegistered, object: nil)
 
         loadInitial()   // 长轮询等首屏拉完再开，不然 since 为空会把最旧消息一批批补进来从头滚
     }
@@ -539,6 +542,20 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                 }
             }
         }
+    }
+
+    /// 旧卡登记成正式资源：把卡片资源 id 换成正式 id，
+    /// 员工换链的 resource_update 回来才能原位更新显示/播放（不下载）。
+    @objc private func legacyResourceRegistered(_ note: Notification) {
+        guard let created = note.object as? WBResource,
+              let legacyId = note.userInfo?["legacyId"] as? String else { return }
+        var changed = false
+        for i in messages.indices where messages[i].resource?.id == legacyId {
+            messages[i].resource?.id = created.id
+            if let t = created.thumbUrl { messages[i].resource?.thumbUrl = t }
+            changed = true
+        }
+        if changed { tableView.reloadData() }
     }
 
     /// 合并新消息，返回真正新增的条数。resource_update 不显示，原位换链。

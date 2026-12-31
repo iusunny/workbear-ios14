@@ -136,7 +136,28 @@ final class DownloadManager: NSObject {
 
     // MARK: - 对外接口
 
-    /// 历史旧链接：先在服务器登记成正式资源，失效的再喊员工换新链接。
+    /// 只刷新直链：喊员工换新链接，换好原位显示/播放。
+    /// 绝不进下载列表——只有老板点下载按钮才下载。
+    func refreshOnly(resource: WBResource) {
+        if resource.isLegacy {
+            refreshLegacy(resource: resource)
+            return
+        }
+        APIClient.shared.refreshResource(id: resource.id) { result in
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let status):
+                    self.notice(status == "still_valid"
+                        ? "链接还能用，不用换"
+                        : "已喊员工刷新直链，换好就能看/播，不会自动下载")
+                case .failure(let e):
+                    self.notice("刷新直链失败：" + e.message)
+                }
+            }
+        }
+    }
+
+    /// 历史旧链接只刷新：登记成正式资源喊员工换链，换好原位显示/播放，不下载。
     func refreshLegacy(resource: WBResource) {
         APIClient.shared.createResource(
             name: resource.name, kind: resource.mediaKind, url: resource.url,
@@ -144,14 +165,15 @@ final class DownloadManager: NSObject {
             DispatchQueue.main.async {
                 switch result {
                 case .success(let created):
+                    // 告诉聊天页：这张旧卡对应正式资源 id，换链回来才能原位更新显示
+                    NotificationCenter.default.post(
+                        name: .wbLegacyResourceRegistered, object: created,
+                        userInfo: ["legacyId": resource.id])
                     APIClient.shared.refreshResource(id: created.id) { r in
                         DispatchQueue.main.async {
                             switch r {
                             case .success:
-                                self.notice("已喊员工刷新直链，换好新链接会自动进下载列表")
-                                var res = created
-                                res.expired = true
-                                self.enqueue(resource: res)
+                                self.notice("已喊员工刷新直链，换好就能看/播，不会自动下载")
                             case .failure(let e):
                                 self.notice("刷新直链失败：" + e.message)
                             }
@@ -177,7 +199,7 @@ final class DownloadManager: NSObject {
                         created.expired = resource.isLinkExpired
                         if created.expired {
                             APIClient.shared.refreshResource(id: created.id) { _ in }
-                            self.notice("旧链接失效，已喊员工换新，换好自动下载")
+                            self.notice("已加入下载列表，旧链接失效已喊员工换新，换好自动下")
                         }
                         self.enqueue(resource: created)
                     case .failure(let e):

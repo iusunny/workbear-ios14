@@ -5,6 +5,7 @@ extension Notification.Name {
     static let wbDownloadsChanged = Notification.Name("wb.downloadsChanged")
     static let wbDownloadNotice = Notification.Name("wb.downloadNotice")
     static let wbResourceUpdated = Notification.Name("wb.resourceUpdated")
+    static let wbLegacyResourceRegistered = Notification.Name("wb.legacyResourceRegistered")
     static let wbUnauthorized = Notification.Name("wb.unauthorized")
     static let wbLoggedOut = Notification.Name("wb.loggedOut")
 }
