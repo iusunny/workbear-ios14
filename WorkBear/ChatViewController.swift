@@ -78,13 +78,17 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         tableView.backgroundColor = WBColor.chatBackground
         tableView.separatorStyle = .none
         tableView.register(MessageCell.self, forCellReuseIdentifier: MessageCell.reuseId)
-        tableView.keyboardDismissMode = .interactive
+        tableView.keyboardDismissMode = .onDrag
         tableView.alpha = 0   // 首屏先藏起来，定位到最新消息底部再露，免得从头滚
         tableView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tableView)
 
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:)))
         tableView.addGestureRecognizer(longPress)
+
+        let tapBlank = UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard))
+        tapBlank.cancelsTouchesInView = false
+        tableView.addGestureRecognizer(tapBlank)
 
         buildInputBar()
         buildJumpButtons()
@@ -366,6 +370,8 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     }
 
     // MARK: - 按钮动作
+
+    @objc private func dismissKeyboard() { view.endEditing(true) }
 
     @objc private func menuTapped() { onMenuTap?() }
 
@@ -720,6 +726,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                 self.sendButton.isEnabled = true
                 switch result {
                 case .success:
+                    self.view.endEditing(true)
                     self.textView.text = ""
                     self.textViewDidChange(self.textView)
                     self.cancelQuote()
