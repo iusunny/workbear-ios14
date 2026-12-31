@@ -212,9 +212,11 @@ final class APIClient {
     // MARK: - 消息
 
     func fetchMessages(channel: String, since: String, limit: Int = 100,
+                       before: String = "",
                        completion: @escaping (Result<[Message], APIError>) -> Void) {
         var q: [String: String] = ["channel": channel, "limit": String(limit)]
         if !since.isEmpty { q["since"] = since }
+        if !before.isEmpty { q["before"] = before }
         raw(path: "/api/messages", query: q) { result in
             completion(self.parseMessages(result))
         }

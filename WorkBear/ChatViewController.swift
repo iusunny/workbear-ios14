@@ -16,6 +16,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private var pollTask: URLSessionDataTask?
     private var pollStopped = false
     private var quoteMessage: Message?
+    private var didInitialLoad = false
     private var createTaskOn = false
 
     private let tableView = UITableView()
@@ -78,6 +79,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         tableView.separatorStyle = .none
         tableView.register(MessageCell.self, forCellReuseIdentifier: MessageCell.reuseId)
         tableView.keyboardDismissMode = .interactive
+        tableView.alpha = 0   // 首屏先藏起来，定位到最新消息底部再露，免得从头滚
         tableView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tableView)
 
@@ -110,14 +112,13 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             self, selector: #selector(downloadNotice(_:)),
             name: .wbDownloadNotice, object: nil)
 
-        loadInitial()
-        startPolling()
+        loadInitial()   // 长轮询等首屏拉完再开，不然 since 为空会把最旧消息一批批补进来从头滚
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         // 离线消息补齐：拿上次看到的最后一条之后的
-        if !lastSeenId.isEmpty {
+        if didInitialLoad && !lastSeenId.isEmpty {
             APIClient.shared.fetchMessages(channel: channel, since: lastSeenId) { [weak self] result in
                 DispatchQueue.main.async {
                     guard let self = self else { return }
@@ -374,7 +375,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
 
     @objc private func employeesUpdated() {
         if !mentionScroll.isHidden { rebuildMentionButtons() }
+        let wasAtBottom = didInitialLoad && isNearBottom()
         tableView.reloadData()   // 头像可能刚到
+        if wasAtBottom { scrollToBottom(animated: false) }
     }
 
     @objc private func downloadNotice(_ note: Notification) {
@@ -440,16 +443,34 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     // MARK: - 收消息
 
     private func loadInitial() {
-        APIClient.shared.fetchMessages(channel: channel, since: "", limit: 100) { [weak self] result in
+        // before 传最大值 = 只要最新 100 条。以前不带 before，服务器按 id 正序给最旧 100 条，
+        // 长轮询再一批批往后补，看起来就是一打开从头开始滚。
+        APIClient.shared.fetchMessages(channel: channel, since: "", limit: 100,
+                                       before: String(Int64.max)) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 switch result {
                 case .success(let list):
                     self.merge(list)
                     self.tableView.reloadData()
+                    self.view.layoutIfNeeded()
+                    self.tableView.layoutIfNeeded()
                     self.scrollToBottom(animated: false)
+                    self.didInitialLoad = true
+                    self.tableView.alpha = 1
+                    // 下一帧再钉一次底，防图片卡片高度算完后位置漂移
+                    DispatchQueue.main.async { [weak self] in
+                        self?.scrollToBottom(animated: false)
+                    }
+                    self.startPolling()
                 case .failure(let e):
-                    self.wbToast("拉消息失败：" + e.message)
+                    self.tableView.alpha = 1
+                    self.wbToast("拉消息失败：" + e.message + "，3 秒后重试")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                        guard let self = self, !self.didInitialLoad else { return }
+                        self.tableView.alpha = 0
+                        self.loadInitial()
+                    }
                 }
             }
         }
@@ -522,8 +543,17 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
 
     private func scrollToBottom(animated: Bool) {
         guard !messages.isEmpty else { return }
-        tableView.scrollToRow(at: IndexPath(row: messages.count - 1, section: 0),
-                              at: .bottom, animated: animated)
+        if animated {
+            tableView.scrollToRow(at: IndexPath(row: messages.count - 1, section: 0),
+                                  at: .bottom, animated: true)
+        } else {
+            // 直接把偏移钉到最底，不走 scrollToRow 的估算，打开就停在最新消息
+            tableView.layoutIfNeeded()
+            let bottom = tableView.contentSize.height - tableView.bounds.height
+                + tableView.adjustedContentInset.bottom
+            tableView.setContentOffset(CGPoint(x: 0, y: max(-tableView.adjustedContentInset.top, bottom)),
+                                       animated: false)
+        }
     }
 
     private func quoteText(for message: Message) -> String? {
