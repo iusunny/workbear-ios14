@@ -86,28 +86,48 @@ final class ImageLoader {
     }
 }
 
+private var wbLoadTokenKey: UInt8 = 0
+
 extension UIImageView {
-    /// 给图片视图加载远程图，带占位图；复用时靠 tag 防串图
-    func wbLoad(urlString: String?, placeholder: UIImage? = nil) {
+    // 防串图标记存关联对象，绝不能用 tag：全屏查看器靠 tag 找图片框排版，
+    // 以前 wbLoad 把 tag 覆盖成 hash，全屏图片框找不到、没尺寸，点开就是黑屏。
+    private var wbLoadToken: String? {
+        get { objc_getAssociatedObject(self, &wbLoadTokenKey) as? String }
+        set { objc_setAssociatedObject(self, &wbLoadTokenKey, newValue, .OBJC_ASSOCIATION_RETAIN_NONATOMIC) }
+    }
+
+    /// 给图片视图加载远程图，带占位图；复用时靠关联对象防串图
+    func wbLoad(urlString: String?, placeholder: UIImage? = nil,
+                completion: ((Bool) -> Void)? = nil) {
         image = placeholder
-        guard let urlString = urlString, !urlString.isEmpty else { return }
-        let token = urlString.hashValue
-        tag = token
+        guard let urlString = urlString, !urlString.isEmpty else {
+            wbLoadToken = nil
+            completion?(false)
+            return
+        }
+        wbLoadToken = urlString
         ImageLoader.shared.loadImage(urlString: urlString) { [weak self] img in
-            guard let self = self, self.tag == token, let img = img else { return }
-            self.image = img
+            guard let self = self, self.wbLoadToken == urlString else { return }
+            if let img = img { self.image = img }
+            completion?(img != nil)
         }
     }
 
-    func wbLoadVideoThumbnail(urlString: String?) {
+    func wbLoadVideoThumbnail(urlString: String?,
+                              completion: ((Bool) -> Void)? = nil) {
         image = nil
         backgroundColor = UIColor.black.withAlphaComponent(0.85)
-        guard let urlString = urlString, !urlString.isEmpty else { return }
-        let token = urlString.hashValue
-        tag = token
+        guard let urlString = urlString, !urlString.isEmpty else {
+            wbLoadToken = nil
+            completion?(false)
+            return
+        }
+        let token = "thumb:" + urlString
+        wbLoadToken = token
         ImageLoader.shared.loadVideoThumbnail(urlString: urlString) { [weak self] img in
-            guard let self = self, self.tag == token, let img = img else { return }
-            self.image = img
+            guard let self = self, self.wbLoadToken == token else { return }
+            if let img = img { self.image = img }
+            completion?(img != nil)
         }
     }
 }
