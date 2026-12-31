@@ -148,6 +148,7 @@ struct Message: Decodable {
     var quoteId: String? = nil
     var recalled: Bool = false
     var ownerVerified: Bool = false
+    var avatarURL: String? = nil   // 服务器随消息带的发送者头像图
     var sortKey: Double = 0   // 历史多图拆开后保持顺序
 
     init() {}
@@ -166,6 +167,7 @@ struct Message: Decodable {
         quoteId = flexString(c, "quote_id")
         recalled = flexBool(c, "recalled") ?? false
         ownerVerified = flexBool(c, "owner_verified") ?? false
+        avatarURL = flexString(c, "avatar_url")
         sortKey = ts
     }
 

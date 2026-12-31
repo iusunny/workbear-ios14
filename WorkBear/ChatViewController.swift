@@ -597,9 +597,11 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         let cell = tableView.dequeueReusableCell(
             withIdentifier: MessageCell.reuseId, for: indexPath) as! MessageCell
         let msg = messages[indexPath.row]
-        let avatarURL = msg.isMine
+        // 头像：消息自带的最准；其次员工表（按显示名查，sender 是席位 id
+        // 比如 muse-main/peer，按 sender 查胖子/光头熊永远查不到）
+        let avatarURL = msg.avatarURL ?? (msg.isMine
             ? EmployeeStore.shared.ownerAvatarURL
-            : EmployeeStore.shared.employee(named: msg.sender)?.avatarURL
+            : EmployeeStore.shared.employee(named: msg.displayName)?.avatarURL)
         cell.configure(message: msg, quoteText: quoteText(for: msg), avatarURL: avatarURL)
         cell.onDownload = { [weak self] in
             guard let res = msg.resource else { return }
