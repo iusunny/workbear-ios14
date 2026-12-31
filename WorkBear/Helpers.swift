@@ -94,15 +94,39 @@ extension UIView {
     }
 }
 
-/// 头像占位：没头像图时显示名字第一个字
+/// 头像占位字：不能只取首字（熊大/熊二都是熊、小熊/小豆/小米都是小、17号/16号都是1，分不清）。
+/// 带数字的取数字（17/16）；小X/熊X 取后一个字（熊/豆/米/呆/大/二）；其余取首字。
+func wbAvatarText(name: String) -> String {
+    let digits = name.filter { $0.isNumber }
+    if !digits.isEmpty { return digits }
+    let chars = Array(name)
+    if chars.count >= 2, chars[0] == "小" || chars[0] == "熊" {
+        return String(chars[chars.count - 1])
+    }
+    return String(name.prefix(1))
+}
+
+/// 头像占位：没头像图时显示能分清人的字，底色按名字分几种，一眼能认
 func wbAvatarPlaceholder(name: String, size: CGFloat) -> UIImage {
+    let palette: [UIColor] = [
+        UIColor(red: 0.13, green: 0.55, blue: 0.35, alpha: 1),
+        UIColor(red: 0.85, green: 0.45, blue: 0.15, alpha: 1),
+        UIColor(red: 0.20, green: 0.45, blue: 0.80, alpha: 1),
+        UIColor(red: 0.55, green: 0.35, blue: 0.75, alpha: 1),
+        UIColor(red: 0.75, green: 0.25, blue: 0.35, alpha: 1),
+        UIColor(red: 0.15, green: 0.60, blue: 0.60, alpha: 1)
+    ]
+    var hash = 0
+    for scalar in name.unicodeScalars { hash = (hash &* 31) &+ Int(scalar.value) }
+    let bg = palette[abs(hash) % palette.count]
     let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size))
     return renderer.image { ctx in
-        WBColor.accent.withAlphaComponent(0.75).setFill()
+        bg.setFill()
         ctx.fill(CGRect(x: 0, y: 0, width: size, height: size))
-        let text = String(name.prefix(1))
+        let text = wbAvatarText(name: name)
+        let fontSize = text.count >= 2 ? size * 0.38 : size * 0.45
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.boldSystemFont(ofSize: size * 0.45),
+            .font: UIFont.boldSystemFont(ofSize: fontSize),
             .foregroundColor: UIColor.white
         ]
         let ts = text.size(withAttributes: attrs)
