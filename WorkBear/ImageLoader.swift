@@ -53,17 +53,27 @@ final class ImageLoader {
             completion(nil)
             return
         }
-        session.dataTask(with: req) { data, response, _ in
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            var image: UIImage? = nil
-            if code >= 200 && code < 300, let data = data {
-                image = UIImage(data: data)
-            }
-            if let image = image {
-                self.cache.setObject(image, forKey: urlString as NSString)
-            }
-            DispatchQueue.main.async { completion(image) }
-        }.resume()
+        func attempt(_ left: Int) {
+            self.session.dataTask(with: req) { data, response, _ in
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                var image: UIImage? = nil
+                if code >= 200 && code < 300, let data = data {
+                    image = UIImage(data: data)
+                }
+                if let image = image {
+                    self.cache.setObject(image, forKey: urlString as NSString)
+                    DispatchQueue.main.async { completion(image) }
+                } else if left > 0 {
+                    // 封面小图偶尔被网络抖一下就没预览，自动重试一次
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
+                        attempt(left - 1)
+                    }
+                } else {
+                    DispatchQueue.main.async { completion(nil) }
+                }
+            }.resume()
+        }
+        attempt(1)
     }
 
     /// 视频封面抽帧（没 thumb_url 时才用）：抽 2 秒处，容差放宽到正负无穷，

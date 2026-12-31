@@ -378,6 +378,10 @@ extension Message {
             var urlStr = ns.substring(with: m.range)
             while let last = urlStr.last, ".,;:!?)]".contains(last) { urlStr.removeLast() }
             guard let url = URL(string: urlStr), let host = url.host?.lowercased() else { continue }
+            // 隧道链接是已登记资源的链接（原消息有正式卡片+封面），
+            // 文字通知里再出现不许拆成没封面的重复卡（老板截图：不显示预览）
+            if host.hasSuffix("serveousercontent.com") || host.hasSuffix("serveo.net")
+                || host.contains("pinggy") || host.hasSuffix("lhr.life") { continue }
             let path = url.path
             let ext = (path as NSString).pathExtension.lowercased()
             // 【大图】IMG_0163.png 后面跟链接：名字和类型从标记拿

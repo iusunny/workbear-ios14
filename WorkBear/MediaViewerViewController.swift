@@ -36,6 +36,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     private var activePlayerVC: AVPlayerViewController? = nil
     private var activeVideoIndex: Int? = nil
     private var statusObservation: NSKeyValueObservation? = nil
+    private var playbackRetriedWithoutHeaders = false
     private var rateObservation: NSKeyValueObservation? = nil
 
     init(resources: [WBResource], startIndex: Int) {
@@ -299,10 +300,11 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
             activePlayer?.play()
             return
         }
+        playbackRetriedWithoutHeaders = false
         startPlayback(index: index)
     }
 
-    private func startPlayback(index: Int) {
+    private func startPlayback(index: Int, useHeaders: Bool = true) {
         guard index >= 0, index < resources.count, index < pages.count else { return }
         let res = resources[index]
         stopPlayback()
@@ -320,7 +322,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         try? session.setActive(true)
 
         var headers: [String: String] = [:]
-        if ImageLoader.isServeo(url) {
+        if useHeaders && ImageLoader.isServeo(url) {
             headers["serveo-skip-browser-warning"] = "true"
         }
         if let base = URL(string: APIClient.shared.baseURLString),
@@ -388,8 +390,15 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
                     }
                     self.activePlayer?.play()
                 case .failed:
-                    let msg = item.error?.localizedDescription
-                        ?? self.activePlayer?.error?.localizedDescription
+                    // 带跳警告头播失败（无法完成操作）就去掉自定义头自动重试一次：
+                    // AVPlayer 不是浏览器，Serveo 警告页本来就不拦它
+                    if !self.playbackRetriedWithoutHeaders {
+                        self.playbackRetriedWithoutHeaders = true
+                        self.startPlayback(index: index, useHeaders: false)
+                        return
+                    }
+                    let err = item.error ?? self.activePlayer?.error
+                    let msg = err.map { "\($0.localizedDescription)（\(($0 as NSError).domain) \(($0 as NSError).code)）" }
                         ?? "未知错误"
                     self.showPlaybackError(index: index, message: msg)
                 default:
@@ -550,6 +559,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         guard i < resources.count else { return }
         if resources[i].mediaKind == "video" {
             loadPage(i)
+            playbackRetriedWithoutHeaders = false
             startPlayback(index: i)
         } else {
             loadPage(i)
