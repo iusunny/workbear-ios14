@@ -626,6 +626,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             switch res.mediaKind {
             case "image": body = "[图片]"
             case "video": body = "[视频]"
+            case "link": body = "[视频链接]"
             case "voice": body = "[语音]"
             default: body = "[文件] " + res.name
             }
@@ -696,6 +697,11 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             return
         }
         switch res.mediaKind {
+        case "link":
+            // 网上视频页：打开原站看（App 里播不了网页）
+            if let url = URL(string: res.url) {
+                UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            }
         case "image", "video":
             // 把当前聊天里所有图片/视频串起来，左右滑上下页
             let media = messages.compactMap { $0.resource }

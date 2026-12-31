@@ -207,7 +207,8 @@ final class MessageCell: UITableViewCell {
 
         if let res = res, !res.url.isEmpty {
             resourceContainer.isHidden = false
-            downloadButton.isHidden = false
+            // 网上视频页链接下不了文件，不给下载按钮，点卡去原站看
+            downloadButton.isHidden = res.mediaKind == "link"
             coverFallbackLabel.isHidden = true
             expiredLabel.isHidden = !res.isLinkExpired
             if res.isLinkExpired {
@@ -234,7 +235,7 @@ final class MessageCell: UITableViewCell {
                         self.showCoverFallback(res: res, failed: !ok)
                     }
                 }
-            case "video":
+            case "video", "link":
                 mediaImageView.isHidden = false
                 playIconView.isHidden = false
                 fileIconView.isHidden = true
@@ -242,10 +243,24 @@ final class MessageCell: UITableViewCell {
                 fileSubLabel.isHidden = true
                 voiceLabel.isHidden = true
                 resourceContainer.backgroundColor = UIColor(white: 0.16, alpha: 1)
-                mediaImageView.wbLoadVideoCover(thumbUrl: res.thumbUrl,
-                                                videoUrl: res.url) { [weak self] ok in
-                    guard let self = self, self.message?.resource?.id == res.id else { return }
-                    self.showCoverFallback(res: res, failed: !ok)
+                if res.mediaKind == "link" {
+                    // 网上视频页：卡面就是员工给的封面图，别去网页里抽帧
+                    if let thumb = res.thumbUrl, !thumb.isEmpty {
+                        mediaImageView.wbLoad(urlString: thumb) { [weak self] ok in
+                            guard let self = self,
+                                  self.message?.resource?.id == res.id else { return }
+                            self.showCoverFallback(res: res, failed: !ok)
+                        }
+                    } else {
+                        mediaImageView.image = nil
+                        showCoverFallback(res: res, failed: true)
+                    }
+                } else {
+                    mediaImageView.wbLoadVideoCover(thumbUrl: res.thumbUrl,
+                                                    videoUrl: res.url) { [weak self] ok in
+                        guard let self = self, self.message?.resource?.id == res.id else { return }
+                        self.showCoverFallback(res: res, failed: !ok)
+                    }
                 }
             case "voice":
                 mediaImageView.isHidden = true
@@ -288,6 +303,7 @@ final class MessageCell: UITableViewCell {
         let sizeText = WBFormat.size(res.size)
         if !sizeText.isEmpty { text += "\n" + sizeText }
         if res.mediaKind == "video" { text += "\n点这里播放" }
+        if res.mediaKind == "link" { text += "\n点这里去原站看" }
         coverFallbackLabel.text = text
         coverFallbackLabel.isHidden = false
         resourceContainer.bringSubviewToFront(coverFallbackLabel)
@@ -348,7 +364,7 @@ final class MessageCell: UITableViewCell {
 
         if let res = res, !res.url.isEmpty {
             switch res.mediaKind {
-            case "image", "video":
+            case "image", "video", "link":
                 m.resourceW = min(220, contentMaxW)
                 m.resourceH = 165
             case "voice":

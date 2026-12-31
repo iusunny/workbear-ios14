@@ -146,6 +146,7 @@ struct WBResource: Decodable {
         let k = kind.lowercased()
         if k == "image" || k == "photo" || k == "picture" { return "image" }
         if k == "video" { return "video" }
+        if k == "link" { return "link" }   // 网上视频页链接（xhamster 等），封面+点开去原站
         if k == "voice" || k == "audio" { return "voice" }
         if k == "file" { return "file" }
         if let m = mime?.lowercased() {
@@ -356,6 +357,18 @@ struct ResourceCreateResponse: Decodable {
 // MARK: - 历史消息链接解析（【大图】/直链 mp4/png 等）
 
 extension Message {
+    /// 网上视频页链接（不是直链文件，是打开网页看的那种）
+    static func isVideoPageLink(host: String, path: String) -> Bool {
+        let sites = ["xhamster", "xvideos", "pornhub", "xnxx", "redtube",
+                     "youporn", "spankbang", "thisvid", "gayforit",
+                     "youtube.com", "youtu.be", "bilibili.com", "b23.tv",
+                     "vimeo.com", "dailymotion", "tube8", "motherless",
+                     "456mov", "javbus", "missav", "jable"]
+        if sites.contains(where: { host.contains($0) }) { return true }
+        let p = path.lowercased()
+        return p.contains("/videos/") || p.contains("/video/")
+    }
+
     /// 把一条历史文字消息拆成：文字 + 每张图/每个视频一条卡片消息。
     /// 已有 resource 的不拆。旧 peer.bearme.../files/<id> 换 workbear 域名救活；
     /// 员工 bearme 直链已失效，标 expired，点刷新喊员工换新。
@@ -388,9 +401,25 @@ extension Message {
             var labelName: String? = nil
             var labelKind: String? = nil
             let before = ns.substring(to: m.range.location)
+            // 封面图：https://workbear.../files/<id>（没后缀）也要认，这是封面
+            let beforeTail = String(before.suffix(30))
+            let afterStart = m.range.location + m.range.length
+            let afterHead = afterStart < ns.length
+                ? ns.substring(with: NSRange(location: afterStart,
+                                             length: min(30, ns.length - afterStart)))
+                : ""
+            if beforeTail.contains("封面") {
+                labelKind = "image"
+                labelName = "封面图"
+            } else if afterHead.contains("[大图]") || afterHead.contains("【大图】")
+                        || afterHead.contains("[图片]") {
+                // 胖子图文版写法：链接在前，[大图] 在链接后面
+                labelKind = "image"
+            }
             for (mark, kind) in [("【大图】", "image"), ("【图片】", "image"),
                                  ("【视频】", "video"), ("【语音】", "voice"),
                                  ("【文件】", "file")] {
+                if labelKind != nil { break }
                 if let r = before.range(of: mark, options: .backwards) {
                     let tail = String(before[r.upperBound...])
                         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -408,7 +437,14 @@ extension Message {
             else if videoExts.contains(ext) { kind = "video" }
             else if voiceExts.contains(ext) { kind = "voice" }
             else if fileExts.contains(ext) { kind = "file" }
-            else if path.hasPrefix("/files/") && host.contains("bearme") { kind = "file" }
+            else if path.hasPrefix("/files/") {
+                // 服务器 /files/<id> 没后缀：图片全走服务器，员工贴的多半是图
+                // （封面图/大图就是这种），按图片卡显示，下载照样能下
+                kind = "image"
+            }
+            else if Message.isVideoPageLink(host: host, path: path) {
+                kind = "link"   // 网上视频页（xhamster 等），做带封面的链接卡
+            }
             else { continue }  // 普通网页链接不做卡片
 
             var finalURL = urlStr
@@ -428,9 +464,21 @@ extension Message {
             res.url = finalURL
             res.employee = displayName
             res.expired = expired
+            if kind == "link" {
+                // 名字从链接尾巴取：japanese-bear-1-xhd77EL -> japanese bear 1
+                var slug = (path as NSString).lastPathComponent
+                if let dot = slug.lastIndex(of: ".") { slug = String(slug[..<dot]) }
+                var parts = slug.split(separator: "-").map(String.init)
+                if let last = parts.last, last.hasPrefix("xh"), last.count >= 6 {
+                    parts.removeLast()
+                }
+                let pretty = parts.joined(separator: " ")
+                if !pretty.isEmpty { res.name = pretty }
+            }
             res.mime = kind == "image" ? "image/jpeg"
                 : kind == "video" ? "video/mp4"
-                : kind == "voice" ? "audio/mp4" : "application/octet-stream"
+                : kind == "voice" ? "audio/mp4"
+                : kind == "link" ? "text/html" : "application/octet-stream"
             resources.append(res)
             cleaned = cleaned.replacingOccurrences(of: urlStr, with: "")
             if let ln = labelName {
@@ -441,11 +489,40 @@ extension Message {
                 cleaned = cleaned.replacingOccurrences(of: "【文件】" + ln, with: "")
             }
         }
+        // 网上视频链接 + 封面图同一条消息：合成一张卡，封面当卡面，
+        // 点卡去原站看，不再单独出一张封面图卡
+        var paired: [WBResource] = []
+        var usedCovers = Set<Int>()
+        for (idx, res) in resources.enumerated() {
+            if res.kind == "link" {
+                var card = res
+                if let coverIdx = resources.indices.first(where: {
+                    $0 != idx && !usedCovers.contains($0)
+                        && resources[$0].kind == "image"
+                        && resources[$0].name == "封面图"
+                }) {
+                    card.thumbUrl = resources[coverIdx].url
+                    usedCovers.insert(coverIdx)
+                }
+                paired.append(card)
+            } else if res.kind == "image" && res.name == "封面图"
+                        && resources.contains(where: { $0.kind == "link" }) {
+                continue   // 封面已配给视频卡（或等着配），不单独出卡
+            } else {
+                paired.append(res)
+            }
+        }
+        resources = paired
         if resources.isEmpty { return [self] }
         cleaned = cleaned
             .replacingOccurrences(of: "【大图】", with: "")
             .replacingOccurrences(of: "【图片】", with: "")
             .replacingOccurrences(of: "【视频】", with: "")
+            .replacingOccurrences(of: "[大图]", with: "")
+            .replacingOccurrences(of: "封面图：", with: "")
+            .replacingOccurrences(of: "封面图:", with: "")
+            .replacingOccurrences(of: "封面：", with: "")
+            .replacingOccurrences(of: "封面:", with: "")
         let lines = cleaned.split(separator: "\n", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
         var kept: [String] = []
