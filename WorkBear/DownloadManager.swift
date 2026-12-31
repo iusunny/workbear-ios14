@@ -17,6 +17,9 @@ struct DownloadItem: Codable {
     var createdTs: Double
     var thumbUrl: String? = nil  // 封面小图（thumb_url），下载列表优先用它
     var expiresAt: Double? = nil // 直链过期时间（expires_at），没到就不许说过期
+    var segmentCount: Int? = nil // 多线程分段数（-1=服务器不支持分段，别再试）
+    var segmentSize: Int64? = nil
+    var segmentTotal: Int64? = nil
 
     /// expires_at 还没到：不许判断成链接过期
     var notYetExpired: Bool {
@@ -28,7 +31,9 @@ struct DownloadItem: Codable {
     var stateText: String {
         switch state {
         case "queued": return "排队中"
-        case "downloading": return "下载中 \(Int(progress * 100))%"
+        case "downloading":
+            let multi = (segmentCount ?? 0) > 1 ? " · 多线程" : ""
+            return "下载中 \(Int(progress * 100))%\(multi)"
         case "paused": return "已暂停 \(Int(progress * 100))%"
         case "waiting": return "链接过期了，已喊员工换新，等新链接…"
         case "failed": return "下载失败" + (errorText.map { "：" + $0 } ?? "")
@@ -50,6 +55,34 @@ final class DownloadManager: NSObject {
     private var session: URLSession!
     private var activeTask: URLSessionDownloadTask?
     private var activeItemId: String?
+
+    // 多线程分段下载：一个文件内部分成几段同时下（Range 请求），
+    // 下载列表里还是一个条目、一条进度；每段下到各自的 .part 文件，
+    // 暂停就停任务留着 .part，继续时每段从自己下到的位置接着下，
+    // 全下完按顺序拼成完整文件。服务器不支持 Range 就退回单线程。
+    private final class SegmentContext {
+        let itemId: String
+        let index: Int
+        let start: Int64
+        let end: Int64          // 含
+        var received: Int64     // 这一段已下字节（含暂停前留下的）
+        var retries = 0
+        var badStatus: Int? = nil
+        var handle: FileHandle? = nil
+        var task: URLSessionDataTask? = nil
+        init(itemId: String, index: Int, start: Int64, end: Int64, received: Int64) {
+            self.itemId = itemId; self.index = index
+            self.start = start; self.end = end; self.received = received
+        }
+        var expected: Int64 { end - start + 1 }
+    }
+    private var segmentTasks: [Int: SegmentContext] = [:]  // taskIdentifier -> 段
+    private var segmentItemId: String? = nil
+    private var segmentCancelled = false
+    private var probeTask: URLSessionDataTask? = nil
+    private var lastSegmentProgressAt = Date.distantPast
+    private static let segmentThreshold: Int64 = 8 * 1024 * 1024
+    private static let segmentParallel = 4
 
     private var documentsDir: URL {
         return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -161,7 +194,7 @@ final class DownloadManager: NSObject {
                     return
                 }
                 if (existing.state == "downloading" || existing.state == "queued")
-                    && self.activeItemId == existing.id {
+                    && (self.activeItemId == existing.id || self.segmentItemId == existing.id) {
                     self.notice("「\(existing.name)」已经在下载列表里排着了")
                     return
                 }
@@ -173,6 +206,8 @@ final class DownloadManager: NSObject {
                         // 链接换了，旧断点数据绑的是旧隧道地址，留着续传必报未知错误码-1，删掉从头下
                         try? FileManager.default.removeItem(
                             at: self.resumeDataURL(itemId: self.items[idx].id))
+                        self.clearParts(itemId: self.items[idx].id)
+                        self.items[idx].segmentCount = nil
                         self.items[idx].progress = 0
                     }
                     if let t = resource.thumbUrl { self.items[idx].thumbUrl = t }
@@ -210,6 +245,17 @@ final class DownloadManager: NSObject {
     func pause(itemId: String) {
         DispatchQueue.main.async {
             guard let idx = self.items.firstIndex(where: { $0.id == itemId }) else { return }
+            if self.segmentItemId == itemId {
+                // 多线程暂停：停掉各段任务，.part 文件留着，继续时各段接着下
+                self.cancelSegments()
+                if let i = self.items.firstIndex(where: { $0.id == itemId }),
+                   self.items[i].state == "downloading" {
+                    self.items[i].state = "paused"
+                }
+                self.saveAndNotify()
+                self.pumpQueue()
+                return
+            }
             if self.activeItemId == itemId, let task = self.activeTask {
                 task.cancel { resumeData in
                     DispatchQueue.main.async {
@@ -237,7 +283,7 @@ final class DownloadManager: NSObject {
         DispatchQueue.main.async {
             guard let idx = self.items.firstIndex(where: { $0.id == itemId }) else { return }
             if self.items[idx].state != "done"
-                && self.activeItemId != itemId {
+                && self.activeItemId != itemId && self.segmentItemId != itemId {
                 self.items[idx].state = "queued"
                 self.items[idx].errorText = nil
                 self.saveAndNotify()
@@ -253,12 +299,16 @@ final class DownloadManager: NSObject {
                 self.activeTask = nil
                 self.activeItemId = nil
             }
+            if self.segmentItemId == itemId {
+                self.cancelSegments()
+            }
             if let item = self.items.first(where: { $0.id == itemId }),
                let fileName = item.localFileName {
                 try? FileManager.default.removeItem(
                     at: self.downloadsDir.appendingPathComponent(fileName))
             }
             try? FileManager.default.removeItem(at: self.resumeDataURL(itemId: itemId))
+            self.clearParts(itemId: itemId)
             self.items.removeAll { $0.id == itemId }
             self.saveAndNotify()
             self.pumpQueue()
@@ -301,13 +351,29 @@ final class DownloadManager: NSObject {
     // MARK: - 队列
 
     private func pumpQueue() {
-        guard activeTask == nil else { return }
+        guard activeTask == nil, segmentItemId == nil else { return }
         // 排队顺序：先加的先下（items 是新在前，所以从尾巴找）
         guard let idx = items.lastIndex(where: { $0.state == "queued" }) else { return }
         startDownload(index: idx)
     }
 
     private func startDownload(index: Int) {
+        let item = items[index]
+        // 大文件走多线程分段；大小不知道的视频/文件先探一下总大小和 Range 支持
+        if item.segmentCount != -1 {
+            if item.size >= Self.segmentThreshold {
+                startSegmented(index: index)
+                return
+            }
+            if item.size <= 0 && (item.kind == "video" || item.kind == "file") {
+                probeSize(index: index)
+                return
+            }
+        }
+        startSingleDownload(index: index)
+    }
+
+    private func startSingleDownload(index: Int) {
         var item = items[index]
         guard let req = ImageLoader.request(for: item.url) else {
             item.state = "failed"
@@ -334,6 +400,247 @@ final class DownloadManager: NSObject {
         activeItemId = item.id
         saveAndNotify()
         task.resume()
+    }
+
+
+    // MARK: - 多线程分段下载
+
+    private func partURL(itemId: String, index: Int) -> URL {
+        return downloadsDir.appendingPathComponent("\(itemId).part\(index)")
+    }
+
+    private func partSize(itemId: String, index: Int) -> Int64 {
+        let path = partURL(itemId: itemId, index: index).path
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
+    private func clearParts(itemId: String) {
+        for i in 0..<16 {
+            try? FileManager.default.removeItem(at: partURL(itemId: itemId, index: i))
+        }
+    }
+
+    /// 停掉所有分段任务（暂停/删除/换链/退回单线程时用），.part 文件不动
+    private func cancelSegments() {
+        segmentCancelled = true
+        probeTask?.cancel()
+        probeTask = nil
+        for (_, ctx) in segmentTasks {
+            ctx.task?.cancel()
+            ctx.handle?.closeFile()
+            ctx.handle = nil
+        }
+        segmentTasks.removeAll()
+        segmentItemId = nil
+    }
+
+    /// 大小未知：Range 要 1 字节探总大小，探到大文件就分段，不行就单线程
+    private func probeSize(index: Int) {
+        var item = items[index]
+        guard var req = ImageLoader.request(for: item.url) else {
+            startSingleDownload(index: index)
+            return
+        }
+        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        item.state = "downloading"
+        item.errorText = nil
+        items[index] = item
+        segmentItemId = item.id
+        segmentCancelled = false
+        saveAndNotify()
+        let itemId = item.id
+        let task = session.dataTask(with: req) { _, response, _ in
+            let http = response as? HTTPURLResponse
+            var total: Int64 = 0
+            if http?.statusCode == 206,
+               let range = http?.value(forHTTPHeaderField: "Content-Range"),
+               let slash = range.lastIndex(of: "/") {
+                total = Int64(range[range.index(after: slash)...]) ?? 0
+            }
+            DispatchQueue.main.async {
+                guard self.segmentItemId == itemId, !self.segmentCancelled else { return }
+                self.probeTask = nil
+                self.segmentItemId = nil
+                guard let idx = self.items.firstIndex(where: { $0.id == itemId }),
+                      self.items[idx].state == "downloading" else {
+                    self.pumpQueue()
+                    return
+                }
+                if total >= Self.segmentThreshold {
+                    self.items[idx].size = total
+                    self.startSegmented(index: idx)
+                } else {
+                    if total > 0 { self.items[idx].size = total }
+                    self.items[idx].segmentCount = -1
+                    self.startSingleDownload(index: idx)
+                }
+            }
+        }
+        probeTask = task
+        task.resume()
+    }
+
+    private func startSegmented(index: Int) {
+        var item = items[index]
+        guard ImageLoader.request(for: item.url) != nil else {
+            item.state = "failed"
+            item.errorText = "链接格式不对，点继续重试"
+            items[index] = item
+            saveAndNotify()
+            pumpQueue()
+            return
+        }
+        let total = item.size
+        let count = Self.segmentParallel
+        let segSize = (total + Int64(count) - 1) / Int64(count)
+        // 分段方案变了（换链/大小变了）旧 .part 对不上，清掉重来
+        if item.segmentTotal != total || item.segmentSize != segSize
+            || item.segmentCount != count {
+            clearParts(itemId: item.id)
+            item.segmentCount = count
+            item.segmentSize = segSize
+            item.segmentTotal = total
+        }
+        item.state = "downloading"
+        item.errorText = nil
+        items[index] = item
+        segmentItemId = item.id
+        segmentCancelled = false
+        segmentTasks.removeAll()
+        saveAndNotify()
+        notice("「\(item.name)」多线程下载中（\(count) 段）")
+        for i in 0..<count {
+            launchSegment(item: item, index: i, segSize: segSize, total: total, retries: 0)
+        }
+        checkSegmentsDone(itemId: item.id)
+    }
+
+    private func launchSegment(item: DownloadItem, index i: Int,
+                               segSize: Int64, total: Int64, retries: Int) {
+        let start = Int64(i) * segSize
+        let end = min(total - 1, start + segSize - 1)
+        var have = partSize(itemId: item.id, index: i)
+        if have > end - start + 1 {
+            try? FileManager.default.removeItem(at: partURL(itemId: item.id, index: i))
+            have = 0
+        }
+        if have == end - start + 1 { return }  // 这段下完了
+        guard var req = ImageLoader.request(for: item.url) else { return }
+        req.setValue("bytes=\(start + have)-\(end)", forHTTPHeaderField: "Range")
+        let ctx = SegmentContext(itemId: item.id, index: i,
+                                 start: start, end: end, received: have)
+        ctx.retries = retries
+        let part = partURL(itemId: item.id, index: i)
+        if !FileManager.default.fileExists(atPath: part.path) {
+            FileManager.default.createFile(atPath: part.path, contents: nil)
+        }
+        ctx.handle = try? FileHandle(forWritingTo: part)
+        ctx.handle?.seekToEndOfFile()
+        let task = session.dataTask(with: req)
+        task.taskDescription = item.id
+        ctx.task = task
+        segmentTasks[task.taskIdentifier] = ctx
+        task.resume()
+    }
+
+    private func segmentProgress(itemId: String) {
+        if Date().timeIntervalSince(lastSegmentProgressAt) < 0.5 { return }
+        lastSegmentProgressAt = Date()
+        guard let idx = items.firstIndex(where: { $0.id == itemId }),
+              let total = items[idx].segmentTotal, total > 0,
+              let count = items[idx].segmentCount, count > 0 else { return }
+        var done: Int64 = 0
+        for i in 0..<count { done += partSize(itemId: itemId, index: i) }
+        let progress = min(1, Double(done) / Double(total))
+        if abs(items[idx].progress - progress) > 0.005 || progress >= 1 {
+            items[idx].progress = progress
+            saveAndNotify()
+        }
+    }
+
+    /// 各段都下完就拼文件
+    private func checkSegmentsDone(itemId: String) {
+        guard segmentItemId == itemId, segmentTasks.isEmpty,
+              let idx = items.firstIndex(where: { $0.id == itemId }),
+              let total = items[idx].segmentTotal,
+              let count = items[idx].segmentCount, count > 0,
+              let segSize = items[idx].segmentSize else { return }
+        for i in 0..<count {
+            let start = Int64(i) * segSize
+            let end = min(total - 1, start + segSize - 1)
+            if partSize(itemId: itemId, index: i) != end - start + 1 { return }
+        }
+        // 按顺序拼
+        let merged = downloadsDir.appendingPathComponent(itemId + ".merged")
+        try? FileManager.default.removeItem(at: merged)
+        FileManager.default.createFile(atPath: merged.path, contents: nil)
+        guard let out = try? FileHandle(forWritingTo: merged) else {
+            segmentFailed(itemId: itemId, errorText: "保存文件失败，点继续重试")
+            return
+        }
+        var ok = true
+        for i in 0..<count {
+            // 分块拼，别把几百 MB 一次读进内存
+            guard let inp = try? FileHandle(forReadingFrom: partURL(itemId: itemId, index: i)) else {
+                ok = false; break
+            }
+            while true {
+                let chunk = inp.readData(ofLength: 1024 * 1024)
+                if chunk.isEmpty { break }
+                out.write(chunk)
+            }
+            inp.closeFile()
+        }
+        out.closeFile()
+        let mergedSize = (try? FileManager.default
+            .attributesOfItem(atPath: merged.path))?[.size] as? NSNumber
+        guard ok, mergedSize?.int64Value == total else {
+            try? FileManager.default.removeItem(at: merged)
+            segmentFailed(itemId: itemId, errorText: "拼文件对不上大小，点继续重试")
+            return
+        }
+        let safeName = items[idx].name.replacingOccurrences(of: "/", with: "_")
+        let fileName = itemId + "-" + safeName
+        let dest = downloadsDir.appendingPathComponent(fileName)
+        try? FileManager.default.removeItem(at: dest)
+        do {
+            try FileManager.default.moveItem(at: merged, to: dest)
+        } catch {
+            segmentFailed(itemId: itemId, errorText: "保存文件失败，点继续重试")
+            return
+        }
+        clearParts(itemId: itemId)
+        try? FileManager.default.removeItem(at: resumeDataURL(itemId: itemId))
+        segmentItemId = nil
+        items[idx].state = "done"
+        items[idx].progress = 1
+        items[idx].localFileName = fileName
+        items[idx].errorText = nil
+        saveAndNotify()
+        notice("「\(items[idx].name)」下完了")
+        pumpQueue()
+    }
+
+    private func segmentFailed(itemId: String, errorText: String,
+                               linkExpired: Bool = false) {
+        cancelSegments()
+        finishWithFailure(itemId: itemId, errorText: errorText,
+                          linkExpired: linkExpired)
+    }
+
+    /// 服务器不支持 Range（回 200 整文件）：退回单线程，别把整文件写进分段
+    private func segmentFallbackToSingle(itemId: String) {
+        cancelSegments()
+        clearParts(itemId: itemId)
+        guard let idx = items.firstIndex(where: { $0.id == itemId }) else {
+            pumpQueue()
+            return
+        }
+        items[idx].segmentCount = -1
+        items[idx].progress = 0
+        notice("「\(items[idx].name)」服务器不支持分段，单线程下载")
+        startSingleDownload(index: idx)
     }
 
     private func resumeDataURL(itemId: String) -> URL {
@@ -386,6 +693,8 @@ final class DownloadManager: NSObject {
                     // 换了新隧道链接，旧断点数据作废，删掉免得续传报未知错误码-1
                     try? FileManager.default.removeItem(
                         at: self.resumeDataURL(itemId: self.items[i].id))
+                    self.clearParts(itemId: self.items[i].id)
+                    self.items[i].segmentCount = nil
                     if self.items[i].state != "done" {
                         self.items[i].progress = 0
                     }
@@ -405,6 +714,12 @@ final class DownloadManager: NSObject {
                     self.activeTask?.cancel()
                     self.activeTask = nil
                     self.activeItemId = nil
+                    self.items[i].state = "queued"
+                    self.items[i].errorText = nil
+                }
+                if changed && self.items[i].state == "downloading"
+                    && self.segmentItemId == self.items[i].id {
+                    self.cancelSegments()
                     self.items[i].state = "queued"
                     self.items[i].errorText = nil
                 }
@@ -440,7 +755,7 @@ final class DownloadManager: NSObject {
 
 // MARK: - URLSessionDownloadDelegate
 
-extension DownloadManager: URLSessionDownloadDelegate {
+extension DownloadManager: URLSessionDownloadDelegate, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
@@ -531,9 +846,92 @@ extension DownloadManager: URLSessionDownloadDelegate {
         }
     }
 
+
+    // MARK: - 分段下载的 data 回调
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let ctx = segmentTasks[dataTask.taskIdentifier] else {
+            completionHandler(.allow)
+            return
+        }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 206 {
+            completionHandler(.allow)
+        } else {
+            // 200=服务器不支持 Range 回整文件；403/404/410=链接可能过期；
+            // 其他=真错误。都先取消，didComplete 里统一处理。
+            ctx.badStatus = code
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        guard let ctx = segmentTasks[dataTask.taskIdentifier] else { return }
+        ctx.handle?.write(data)
+        ctx.received += Int64(data.count)
+        let itemId = ctx.itemId
+        DispatchQueue.main.async { self.segmentProgress(itemId: itemId) }
+    }
+
+    private func segmentTaskCompleted(task: URLSessionTask, error: Error?) {
+        guard let ctx = segmentTasks.removeValue(forKey: task.taskIdentifier) else { return }
+        ctx.handle?.closeFile()
+        ctx.handle = nil
+        if segmentCancelled || segmentItemId != ctx.itemId { return }
+        let itemId = ctx.itemId
+        if let code = ctx.badStatus {
+            if code == 200 {
+                segmentFallbackToSingle(itemId: itemId)
+            } else if [403, 404, 410].contains(code),
+                      let item = items.first(where: { $0.id == itemId }),
+                      !item.notYetExpired {
+                segmentFailed(itemId: itemId,
+                              errorText: "链接过期（服务器返回 \(code)）",
+                              linkExpired: true)
+            } else {
+                segmentFailed(itemId: itemId,
+                              errorText: "服务器返回 \(code)，点继续重试")
+            }
+            return
+        }
+        let have = partSize(itemId: itemId, index: ctx.index)
+        if error == nil && have == ctx.expected {
+            segmentProgress(itemId: itemId)
+            checkSegmentsDone(itemId: itemId)
+            return
+        }
+        // 这段断了/没下满：单独重试这一段（最多 3 次），其他段不受影响
+        if ctx.retries < 3,
+           let idx = items.firstIndex(where: { $0.id == itemId }),
+           let segSize = items[idx].segmentSize,
+           let total = items[idx].segmentTotal {
+            let item = items[idx]
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                guard self.segmentItemId == itemId, !self.segmentCancelled else { return }
+                self.launchSegment(item: item, index: ctx.index,
+                                   segSize: segSize, total: total,
+                                   retries: ctx.retries + 1)
+            }
+            return
+        }
+        let msg = error?.localizedDescription ?? "分段没下完整"
+        segmentFailed(itemId: itemId, errorText: "\(msg)，点继续重试")
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
-        guard let itemId = task.taskDescription else { return }
+        // 分段任务走自己的完成处理
+        if segmentTasks[task.taskIdentifier] != nil {
+            DispatchQueue.main.async {
+                self.segmentTaskCompleted(task: task, error: error)
+            }
+            return
+        }
+        guard task is URLSessionDownloadTask,
+              let itemId = task.taskDescription else { return }
         guard let error = error else { return }   // 成功在 didFinishDownloadingTo 处理
         let ns = error as NSError
         if ns.code == NSURLErrorCancelled {
@@ -602,6 +1000,9 @@ extension DownloadManager: URLSessionDownloadDelegate {
         if activeItemId == itemId {
             activeTask = nil
             activeItemId = nil
+        }
+        if segmentItemId == itemId {
+            cancelSegments()
         }
         guard let idx = items.firstIndex(where: { $0.id == itemId }) else {
             pumpQueue()

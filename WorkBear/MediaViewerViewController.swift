@@ -30,6 +30,11 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     private let downloadButton = UIButton(type: .custom)
     private var pages: [Page] = []
     private var lastLayoutSize: CGSize = .zero
+    // 横竖屏切换期间锁住当前页：旋转时 bounds 先变、contentOffset 还是旧值，
+    // scrollViewDidScroll 拿旧 offset 除新宽度会算出随机页码把 currentIndex 改掉，
+    // 之后 layoutPages 再按错页码定位，看着就是横屏/竖屏资源乱跳。
+    private var isRotating = false
+    private var rotationPinnedIndex: Int? = nil
 
     // 当前正在播的视频：强引用钉住，别被释放（释放了就是点了没反应/黑屏）
     private var activePlayer: AVPlayer? = nil
@@ -136,6 +141,32 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         layoutPages()
+    }
+
+    override func viewWillTransition(to size: CGSize,
+                                     with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        // 旋转开始前先把当前页钉死，横竖来回都还是这一张/这一条视频
+        syncCurrentIndex()
+        rotationPinnedIndex = currentIndex
+        isRotating = true
+        coordinator.animate(alongsideTransition: { _ in
+            self.view.layoutIfNeeded()
+            self.pinToPinnedIndex()
+        }, completion: { _ in
+            self.pinToPinnedIndex()
+            self.isRotating = false
+            self.rotationPinnedIndex = nil
+            self.updateLabels()
+        })
+    }
+
+    /// 旋转后把偏移量钉回钉住的那一页（新宽度 × 页码）
+    private func pinToPinnedIndex() {
+        guard let idx = rotationPinnedIndex, scrollView.bounds.width > 0 else { return }
+        currentIndex = min(max(idx, 0), max(resources.count - 1, 0))
+        scrollView.contentOffset = CGPoint(
+            x: scrollView.bounds.width * CGFloat(currentIndex), y: 0)
     }
 
     private func buildPages() {
@@ -494,6 +525,9 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         }
         if sizeChanged {
             lastLayoutSize = scrollView.bounds.size
+            // 尺寸变了（旋转）按钉住的页码定位，没有钉就用当前页，绝不按旧偏移量猜
+            let idx = rotationPinnedIndex ?? currentIndex
+            currentIndex = min(max(idx, 0), max(resources.count - 1, 0))
             scrollView.contentOffset = CGPoint(x: w * CGFloat(currentIndex), y: 0)
         }
         view.bringSubviewToFront(downloadButton)
@@ -512,7 +546,8 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     }
 
     private func syncCurrentIndex() {
-        guard scrollView.bounds.width > 0, !resources.isEmpty else { return }
+        // 旋转中偏移量和宽度对不上，这时候算页码必乱跳，直接跳过
+        guard !isRotating, scrollView.bounds.width > 0, !resources.isEmpty else { return }
         let idx = Int(round(scrollView.contentOffset.x / scrollView.bounds.width))
         let clamped = min(max(idx, 0), resources.count - 1)
         if clamped != currentIndex {
@@ -527,14 +562,14 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
-        guard scrollView == self.scrollView else { return }
+        guard scrollView == self.scrollView, !isRotating else { return }
         syncCurrentIndex()
         updateLabels()
         startPlaybackIfVideo(index: currentIndex)
     }
 
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
-        guard scrollView == self.scrollView else { return }
+        guard scrollView == self.scrollView, !isRotating else { return }
         syncCurrentIndex()
         updateLabels()
         startPlaybackIfVideo(index: currentIndex)
