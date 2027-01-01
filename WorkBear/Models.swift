@@ -40,6 +40,7 @@ struct Employee: Decodable {
     var online: Bool = false
     var busy: Bool = false
     var lastSeen: Double = 0
+    var lastActive: Double = 0
     var quotaWeekPct: Double? = nil      // 周额度已用百分比 0-100
     var quotaRefresh: String? = nil      // 额度刷新说明（服务器给啥显示啥）
     var extraTokens: String? = nil       // 额外词元（可能是数字也可能是文字）
@@ -62,6 +63,7 @@ struct Employee: Decodable {
         online = flexBool(c, "online") ?? false
         busy = flexBool(c, "busy") ?? false
         lastSeen = flexDouble(c, "last_seen") ?? 0
+        lastActive = flexDouble(c, "last_active") ?? lastSeen
         quotaWeekPct = flexDouble(c, "quota_week_pct")
         quotaRefresh = flexString(c, "quota_refresh")
         extraTokens = flexString(c, "extra_tokens")
@@ -69,6 +71,15 @@ struct Employee: Decodable {
         avatarURL = flexString(c, "avatar_url")
     }
 
+    var lastActiveText: String {
+        let t = lastActive > 0 ? lastActive : lastSeen
+        if t <= 0 { return "没动静记录" }
+        let sec = Date().timeIntervalSince1970 - t
+        if sec < 90 { return "刚刚活跃" }
+        if sec < 3600 { return "\(Int(sec/60))分钟前活跃" }
+        if sec < 86400 { return "\(Int(sec/3600))小时前活跃" }
+        return "\(Int(sec/86400))天前活跃"
+    }
     var statusText: String {
         if busy { return "忙碌" }
         if online { return "在线" }
@@ -199,6 +210,8 @@ struct Message: Decodable {
     var recalled: Bool = false
     var ownerVerified: Bool = false
     var avatarURL: String? = nil   // 服务器随消息带的发送者头像图
+    var readBy: [String] = []      // 谁看过这条（员工拉到=已读）
+    var transcript: String = ""    // 语音转的文字
     var sortKey: Double = 0   // 历史多图拆开后保持顺序
 
     init() {}
@@ -218,6 +231,10 @@ struct Message: Decodable {
         recalled = flexBool(c, "recalled") ?? false
         ownerVerified = flexBool(c, "owner_verified") ?? false
         avatarURL = flexString(c, "avatar_url")
+        transcript = flexString(c, "transcript") ?? ""
+        if let arr = try? c.decode([String].self, forKey: FlexKey(stringValue: "read_by")!) {
+            readBy = arr
+        }
         sortKey = ts
     }
 
@@ -279,6 +296,7 @@ struct BoardTask: Decodable {
     var status: String = ""
     var createdTs: Double = 0
     var updatedTs: Double = 0
+    var source: String = ""
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: FlexKey.self)
@@ -289,8 +307,18 @@ struct BoardTask: Decodable {
         status = flexString(c, "status") ?? ""
         createdTs = flexDouble(c, "created_ts") ?? 0
         updatedTs = flexDouble(c, "updated_ts") ?? 0
+        source = flexString(c, "source") ?? ""
     }
 
+    var lastActiveText: String {
+        let t = lastActive > 0 ? lastActive : lastSeen
+        if t <= 0 { return "没动静记录" }
+        let sec = Date().timeIntervalSince1970 - t
+        if sec < 90 { return "刚刚活跃" }
+        if sec < 3600 { return "\(Int(sec/60))分钟前活跃" }
+        if sec < 86400 { return "\(Int(sec/3600))小时前活跃" }
+        return "\(Int(sec/86400))天前活跃"
+    }
     var statusText: String {
         switch status.lowercased() {
         case "pending", "todo", "queued", "waiting": return "待办"
