@@ -88,17 +88,6 @@ struct Employee: Decodable {
         if sec < 86400 { return "\(Int(sec/3600))小时前活跃" }
         return "\(Int(sec/86400))天前活跃"
     }
-    /// 额度新旧一眼看出来：刚更新 / X前更新 / 旧数
-    var quotaUpdatedText: String {
-        if quotaUpdatedTs <= 0 { return "额度没报过" }
-        let sec = Date().timeIntervalSince1970 - quotaUpdatedTs
-        let age: String
-        if sec < 90 { age = "刚刚更新" }
-        else if sec < 3600 { age = "\(Int(sec/60))分钟前更新" }
-        else if sec < 86400 { age = "\(Int(sec/3600))小时前更新" }
-        else { age = "\(Int(sec/86400))天前更新" }
-        return quotaStale ? "额度旧数·" + age : "额度" + age
-    }
     var statusText: String {
         if busy { return "忙碌" }
         if online { return "在线" }

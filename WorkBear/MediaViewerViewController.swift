@@ -48,6 +48,11 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     private var playbackRetriedWithoutHeaders = false
     private var autoRefreshAsked = Set<String>()   // 播失败自动喊员工换链，每条只喊一次
     private var rateObservation: NSKeyValueObservation? = nil
+    // 续播 seek 进行中：这期间不许存位置（会把上次位置冲掉），
+    // generation 用来作废超时/换页之后迟到的 seek 回调，只续播一次
+    private var resumeSeekInFlight = false
+    private var resumeSeekGeneration = 0
+    private var resumeSeekTimeout: DispatchWorkItem? = nil
 
     init(resources: [WBResource], startIndex: Int) {
         self.resources = resources
@@ -461,10 +466,11 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
                             self.pages[index].container.bringSubviewToFront(errorButton)
                         }
                     }
-                    self.resumeIfNeeded(index: index)
-                    self.activePlayer?.play()
-                    if self.chosenRate != 1 { self.activePlayer?.rate = self.chosenRate }
-                    self.startPositionTimer(index: index)
+                    // 有上次位置：先 seek 到附近、seek 完再播（resumeIfNeeded
+                    // 内部负责 play 和存位置定时器），不再先播开头再精确跳
+                    if !self.resumeIfNeeded(index: index) {
+                        self.playActivePlayer(index: index)
+                    }
                 case .failed:
                     // 带跳警告头播失败（无法完成操作）就去掉自定义头自动重试一次：
                     // AVPlayer 不是浏览器，Serveo 警告页本来就不拦它
@@ -517,11 +523,21 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
                 }
             }
         }
-        player.play()
+        // 有上次位置就先别播开头：等 ready 后直接 seek 到上次位置附近再播，
+        // 不然开头先缓冲一遍、再精确跳中间重新拉，隧道慢就卡死在那一帧
+        let savedPos = UserDefaults.standard.double(forKey: positionKey(res))
+        if savedPos <= 5 {
+            player.play()
+        }
     }
 
     private func stopPlayback() {
         savePosition()
+        // 作废还没回来的续播 seek，免得换页/关掉之后它又把播放器叫起来
+        resumeSeekGeneration += 1
+        resumeSeekTimeout?.cancel()
+        resumeSeekTimeout = nil
+        resumeSeekInFlight = false
         positionTimer?.invalidate()
         positionTimer = nil
         statusObservation?.invalidate()
@@ -548,6 +564,10 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     /// 播放失败：界面上写清真实原因 + 点重试，别静默黑屏
     private func showPlaybackError(index: Int, message: String) {
         guard index < pages.count else { return }
+        resumeSeekGeneration += 1
+        resumeSeekTimeout?.cancel()
+        resumeSeekTimeout = nil
+        resumeSeekInFlight = false
         let res = resources[index]
         pages[index].spinner?.stopAnimating()
         pages[index].thumbView?.isHidden = false
@@ -750,10 +770,17 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         return "wb.playPos." + (res.id.isEmpty ? res.url : res.id)
     }
     private func savePosition() {
-        guard let idx = activeVideoIndex, idx < resources.count,
+        // 续播 seek 还没落点时当前位置是 0/旧值，存了会冲掉上次位置
+        guard !resumeSeekInFlight,
+              let idx = activeVideoIndex, idx < resources.count,
               let player = activePlayer else { return }
         let t = player.currentTime().seconds
-        if t > 3 {
+        guard t.isFinite else { return }
+        let dur = player.currentItem?.duration.seconds ?? 0
+        if t <= 3 || (dur.isFinite && dur > 0 && t >= dur - 5) {
+            // 拖回开头或播到结尾：清掉，下次打开从头播
+            UserDefaults.standard.removeObject(forKey: positionKey(resources[idx]))
+        } else {
             UserDefaults.standard.set(t, forKey: positionKey(resources[idx]))
         }
     }
@@ -763,15 +790,75 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
             self?.savePosition()
         }
     }
-    private func resumeIfNeeded(index: Int) {
+    private func playActivePlayer(index: Int) {
+        activePlayer?.play()
+        if chosenRate != 1 { activePlayer?.rate = chosenRate }
+        startPositionTimer(index: index)
+    }
+
+    /// 续播：返回 true 表示已接管播放（先 seek、落点后再 play），
+    /// 调用方不要再自己 play。seek 给 ±2 秒宽容、跳到附近就播，
+    /// 不死等精确帧；8 秒跳不动或 seek 失败就清掉上次位置从头播，
+    /// 绝不卡死在转圈。同一条只续播一次（generation 作废迟到回调）。
+    private func resumeIfNeeded(index: Int) -> Bool {
         guard index < resources.count, let player = activePlayer,
-              let item = player.currentItem else { return }
+              let item = player.currentItem else { return false }
         let saved = UserDefaults.standard.double(forKey: positionKey(resources[index]))
+        guard saved > 5 else { return false }
         let dur = item.duration.seconds
-        if saved > 5, dur.isFinite, dur > 0, saved < dur - 10 {
-            player.seek(to: CMTime(seconds: saved, preferredTimescale: 600))
-            wbToast("接着上次 \(Int(saved/60)):\(String(format: "%02d", Int(saved)%60)) 播")
+        if dur.isFinite, dur > 0, saved >= dur - 10 {
+            UserDefaults.standard.removeObject(forKey: positionKey(resources[index]))
+            return false
         }
+        resumeSeekGeneration += 1
+        let generation = resumeSeekGeneration
+        resumeSeekInFlight = true
+        player.pause()
+        pages[index].spinner?.startAnimating()
+        let tolerance = CMTime(seconds: 2, preferredTimescale: 600)
+        // 超时兜底：seek 回调一直不来也不能卡死
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self = self, self.resumeSeekGeneration == generation,
+                  self.activeVideoIndex == index else { return }
+            self.resumeSeekFallback(index: index)
+        }
+        resumeSeekTimeout?.cancel()
+        resumeSeekTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: timeout)
+        player.seek(to: CMTime(seconds: saved, preferredTimescale: 600),
+                    toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
+            DispatchQueue.main.async {
+                guard let self = self, self.resumeSeekGeneration == generation,
+                      self.activeVideoIndex == index else { return }
+                self.resumeSeekTimeout?.cancel()
+                self.resumeSeekTimeout = nil
+                if finished {
+                    self.resumeSeekInFlight = false
+                    self.pages[index].spinner?.stopAnimating()
+                    wbToast("接着上次 \(Int(saved/60)):\(String(format: "%02d", Int(saved)%60)) 播")
+                    self.playActivePlayer(index: index)
+                } else {
+                    self.resumeSeekFallback(index: index)
+                }
+            }
+        }
+        return true
+    }
+
+    /// 续播位置拉不动：清掉记住的位置、取消挂着的 seek、从头播
+    private func resumeSeekFallback(index: Int) {
+        resumeSeekGeneration += 1
+        resumeSeekTimeout?.cancel()
+        resumeSeekTimeout = nil
+        resumeSeekInFlight = false
+        guard index < resources.count, let player = activePlayer else { return }
+        UserDefaults.standard.removeObject(forKey: positionKey(resources[index]))
+        player.currentItem?.cancelPendingSeeks()
+        pages[index].spinner?.stopAnimating()
+        wbToast("上次位置拉不动，从头播")
+        player.seek(to: .zero, toleranceBefore: .zero,
+                    toleranceAfter: CMTime(seconds: 2, preferredTimescale: 600))
+        playActivePlayer(index: index)
     }
 
     @objc private func rateTapped() {
