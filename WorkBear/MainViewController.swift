@@ -151,10 +151,13 @@ final class MainViewController: UIViewController {
         }
     }
 
-    /// 群聊标题带人数：员工 + 老板自己，名单变了跟着变
+    /// 群聊标题：大标题「群聊」，下面小字「N位成员」（员工 + 老板自己），
+    /// 名单变了跟着变。title 本身保留人数，返回按钮上还看得见。
     private func updateTitleCount() {
         let n = EmployeeStore.shared.employees.count
         title = n > 0 ? "群聊（\(n + 1)）" : "群聊"
+        navigationItem.titleView = wbTitleView(
+            title: "群聊", subtitle: n > 0 ? "\(n + 1)位成员" : "")
     }
 
     @objc private func employeesUpdated() { updateTitleCount() }

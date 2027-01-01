@@ -1,0 +1,1415 @@
+import UIKit
+import AVFoundation
+import Photos
+import Network
+
+// MARK: - Apple TV 航拍轮播
+// 老板 2027-01-01 定：背景加「航拍」选项，Apple TV 航拍视频接口所有视频轮播，
+// 界面按画的设计图：预览在上、最近使用、画面来源四格（本地图片/本地视频/
+// 在线链接/航拍轮播）、仅 WiFi 开关、当前航拍+换一段、声音、片段、
+// 背景变暗、填充方式、字体、字号、纯色背景。
+//
+// 航拍清单运行时向 Apple 的 entries.json 拉（tvOS 11 清单，1080p H.264，
+// 手机上播得动、流量也比 4K 省），拉到的清单存本地，下次直接用。
+// 拉不到就用内置兜底几段，都是 Apple 官方视频地址，不至于黑屏。
+
+extension Notification.Name {
+    static let wbAerialChanged = Notification.Name("wb.aerialChanged")
+}
+
+enum WBAerial {
+    struct Item: Codable {
+        var name: String
+        var url: String
+    }
+
+    private static let d = UserDefaults.standard
+    private static let entriesURL = "https://sylvan.apple.com/Aerials/2x/entries.json"
+
+    /// 内置兜底：清单拉不到时先播这几段（Apple 官方地址）
+    static let fallback: [Item] = [
+        Item(name: "冰岛海岸",
+             url: "https://sylvan.apple.com/Videos/SE_A016_C009_SDR_20190717_SDR_2K_AVC.mov"),
+        Item(name: "南加州到下加利福尼亚",
+             url: "https://sylvan.apple.com/Videos/comp_A114_C001_0305OT_v10_SDR_FINAL_22062018_SDR_2K_AVC.mov"),
+        Item(name: "格陵兰",
+             url: "https://sylvan.apple.com/Videos/comp_GL_G004_C010_v03_6Mbps.mov"),
+        Item(name: "韩国和日本夜景",
+             url: "https://sylvan.apple.com/Videos/comp_GMT026_363A_103NC_E1027_KOREA_JAPAN_NIGHT_v17_SDR_FINAL_25062018_SDR_2K_AVC.mov"),
+        Item(name: "洛杉矶",
+             url: "https://sylvan.apple.com/Videos/comp_LA_A006_C008_t9_6M_HB_tag0.mov"),
+        Item(name: "洛杉矶夜景",
+             url: "https://sylvan.apple.com/Videos/comp_LA_A009_C009_PSNK_v02_SDR_PS_FINAL_20180709_SDR_2K_AVC.mov"),
+        Item(name: "洛杉矶上空",
+             url: "https://sylvan.apple.com/Videos/comp_LA_A008_C004_ALT_v33_6Mbps.mov"),
+        Item(name: "洛杉矶海岸",
+             url: "https://sylvan.apple.com/Videos/comp_LA_A006_C004_v01_SDR_FINAL_PS_20180730_SDR_2K_AVC.mov"),
+    ]
+
+    static var playlist: [Item] {
+        get {
+            if let data = d.data(forKey: "wb.aerialPlaylist"),
+               let list = try? JSONDecoder().decode([Item].self, from: data),
+               !list.isEmpty {
+                return list
+            }
+            return fallback
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                d.set(data, forKey: "wb.aerialPlaylist")
+            }
+        }
+    }
+
+    static var currentIndex: Int {
+        get {
+            let list = playlist
+            let i = d.integer(forKey: "wb.aerialIndex")
+            return list.isEmpty ? 0 : ((i % list.count) + list.count) % list.count
+        }
+        set { d.set(newValue, forKey: "wb.aerialIndex") }
+    }
+
+    static var current: Item? {
+        let list = playlist
+        guard !list.isEmpty else { return nil }
+        return list[currentIndex]
+    }
+
+    /// 仅 WiFi 播放航拍，默认开，怕费流量
+    static var wifiOnly: Bool {
+        get { d.object(forKey: "wb.aerialWifiOnly") == nil
+            ? true : d.bool(forKey: "wb.aerialWifiOnly") }
+        set {
+            d.set(newValue, forKey: "wb.aerialWifiOnly")
+            WBAerialPlayer.shared.refreshPlayback()
+            notifyChanged()
+        }
+    }
+
+    // MARK: 网络状态（WiFi 还是流量）
+    private static let monitor = NWPathMonitor()
+    private static var monitorStarted = false
+    private(set) static var isWiFi = false
+    private(set) static var isOnline = false
+
+    static func startMonitorIfNeeded() {
+        guard !monitorStarted else { return }
+        monitorStarted = true
+        monitor.pathUpdateHandler = { path in
+            DispatchQueue.main.async {
+                let wifi = path.usesInterfaceType(.wifi)
+                let online = path.status == .satisfied
+                let changed = wifi != isWiFi || online != isOnline
+                isWiFi = wifi
+                isOnline = online
+                if changed {
+                    WBAerialPlayer.shared.refreshPlayback()
+                    notifyChanged()
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "wb.aerial.network"))
+    }
+
+    /// 现在能不能播航拍（仅 WiFi 开着且没连 WiFi 就不播）
+    static var canPlayNow: Bool {
+        !wifiOnly || isWiFi
+    }
+
+    static var statusText: String {
+        if !canPlayNow { return "仅 WiFi 播放航拍，现在没连 WiFi，航拍先停着" }
+        if !isOnline { return "没网，航拍播不了，连上网自动播" }
+        return ""
+    }
+
+    static func notifyChanged() {
+        NotificationCenter.default.post(name: .wbAerialChanged, object: nil)
+    }
+
+    /// 手动换一段 / 播完自动换下一段。expected 是当前正在播的那段下标，
+    /// 预览和聊天页共用一个播放器，只会换一次，不会跳两段。
+    static func advance(from expected: Int? = nil) {
+        let list = playlist
+        guard list.count > 1 else { return }
+        if let expected = expected, expected != currentIndex { return }
+        currentIndex = (currentIndex + 1) % list.count
+        if WBAppearance.bgKind == "aerial" {
+            WBAppearance.bgVersion += 1
+            WBAppearance.notify()
+        }
+        WBAerialPlayer.shared.loadCurrent()
+        notifyChanged()
+    }
+
+    // MARK: 拉清单
+    private static var fetching = false
+    static func fetchPlaylistIfNeeded() {
+        startMonitorIfNeeded()
+        guard !fetching, let url = URL(string: entriesURL) else { return }
+        fetching = true
+        var req = URLRequest(url: url, timeoutInterval: 20)
+        req.setValue("AppleTV/11.0", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            DispatchQueue.main.async {
+                fetching = false
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data)
+                else { return }
+                var items: [Item] = []
+                collect(from: obj, into: &items)
+                // 去重、至少比兜底多才换，免得拉到半份清单把好的覆盖了
+                var seen = Set<String>()
+                items = items.filter { seen.insert($0.url).inserted }
+                guard items.count > fallback.count else { return }
+                let oldCurrentURL = current?.url
+                playlist = items
+                if let old = oldCurrentURL,
+                   let idx = items.firstIndex(where: { $0.url == old }) {
+                    currentIndex = idx
+                } else if currentIndex >= items.count {
+                    currentIndex = 0
+                }
+                notifyChanged()
+            }
+        }.resume()
+    }
+
+    /// 清单结构各版本不一样，递归找带视频地址的字典：
+    /// tvOS11 是 assets 里 url-1080-H264 + accessibilityLabel，
+    /// tvOS10 是 name + assets 里 url。两种都认。
+    private static func collect(from obj: Any, into items: inout [Item]) {
+        if let dict = obj as? [String: Any] {
+            let urlKeys = ["url-1080-H264", "url-1080-SDR", "url"]
+            if let key = urlKeys.first(where: { dict[$0] is String }),
+               let url = dict[key] as? String,
+               url.hasPrefix("https://"), url.contains(".mov") {
+                let name = (dict["accessibilityLabel"] as? String)
+                    ?? (dict["name"] as? String) ?? "Apple TV 航拍"
+                items.append(Item(name: name, url: url))
+            }
+            for value in dict.values { collect(from: value, into: &items) }
+        } else if let arr = obj as? [Any] {
+            for value in arr { collect(from: value, into: &items) }
+        }
+    }
+}
+
+/// 航拍共用播放器：预览和聊天页看的是同一个播放器、同一段画面，
+/// 只拉一份流，不费双倍流量，也不会两边播的段对不上。
+final class WBAerialPlayer {
+    static let shared = WBAerialPlayer()
+    let player = AVPlayer()
+    private var endObserver: NSObjectProtocol?
+    private var failObserver: NSObjectProtocol?
+    private var statusObservation: NSKeyValueObservation?
+    private var loadedIndex = -1
+    private var loadedURL = ""
+    private var failureCount = 0
+    private(set) var layerCount = 0
+
+    private init() {
+        player.isMuted = true
+        player.actionAtItemEnd = .none
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(resumeIfNeeded),
+            name: UIApplication.willEnterForegroundNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(resumeIfNeeded),
+            name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(resumeIfNeeded),
+            name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+    }
+
+    func registerLayer() {
+        layerCount += 1
+        loadCurrent()
+        refreshPlayback()
+    }
+
+    func unregisterLayer() {
+        layerCount = max(0, layerCount - 1)
+        if layerCount == 0 { player.pause() }
+    }
+
+    func loadCurrent() {
+        WBAerial.fetchPlaylistIfNeeded()
+        guard let item = WBAerial.current, let url = URL(string: item.url) else { return }
+        if loadedURL == item.url, player.currentItem != nil {
+            refreshPlayback()
+            return
+        }
+        loadedURL = item.url
+        loadedIndex = WBAerial.currentIndex
+        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = failObserver { NotificationCenter.default.removeObserver(o) }
+        statusObservation?.invalidate()
+        let playerItem = AVPlayerItem(url: url)
+        player.replaceCurrentItem(with: playerItem)
+        let idx = loadedIndex
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: playerItem,
+            queue: .main) { _ in
+            // 播完自动换下一段轮播
+            WBAerial.advance(from: idx)
+        }
+        failObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime, object: playerItem,
+            queue: .main) { [weak self] _ in
+            self?.handleFailure(from: idx)
+        }
+        statusObservation = playerItem.observe(\.status, options: [.new]) {
+            [weak self] item, _ in
+            DispatchQueue.main.async {
+                if item.status == .readyToPlay {
+                    self?.failureCount = 0
+                    self?.refreshPlayback()
+                    WBAerial.notifyChanged()
+                } else if item.status == .failed {
+                    self?.handleFailure(from: idx)
+                }
+            }
+        }
+        refreshPlayback()
+    }
+
+    private func handleFailure(from idx: Int) {
+        // 一段播不了就跳下一段；全都播不了就停，别死循环刷流量
+        failureCount += 1
+        guard failureCount < max(3, WBAerial.playlist.count) else {
+            player.pause()
+            WBAerial.notifyChanged()
+            return
+        }
+        loadedURL = ""
+        WBAerial.advance(from: idx)
+    }
+
+    @objc func resumeIfNeeded() {
+        refreshPlayback()
+    }
+
+    func refreshPlayback() {
+        guard layerCount > 0, WBAppearance.bgKind == "aerial" else {
+            player.pause()
+            return
+        }
+        if WBAerial.canPlayNow {
+            if player.currentItem == nil { loadCurrent() }
+            player.play()
+        } else {
+            player.pause()
+        }
+    }
+
+    var isPlaying: Bool { player.rate > 0 }
+}
+
+// MARK: - 外观设置页（按老板确认的设计图）
+// 从上到下：大预览（左上「预览」、气泡、右下背景类型）→ 最近使用 6 个
+// → 画面来源四格 → 仅 WiFi / 当前航拍换一段 → 声音 → 片段 → 背景变暗
+// → 填充方式 → 字体 → 字号 → 纯色背景。
+// 原有功能全保留：在线链接、清除背景、单独声音、字体全选、片段循环、
+// 最近缩略图点换长按删、原文件删了变灰提示重选。
+
+final class WBAppearanceSettingsViewController: UIViewController,
+    UIImagePickerControllerDelegate, UINavigationControllerDelegate,
+    UIDocumentPickerDelegate, UITextFieldDelegate {
+
+    private let previewBg = WBChatBackgroundView(forceMuted: true)
+    private let previewOther = UITextView()
+    private let previewMine = UITextView()
+    private let previewKindPill = UILabel()
+    private let bgStatus = UILabel()
+    private let audioStatus = UILabel()
+    private let onlineAudioField = UITextField()
+    private let clipStartField = UITextField()
+    private let clipEndField = UITextField()
+    private let dimSlider = UISlider()
+    private let soundSwitch = UISwitch()
+    private let wifiSwitch = UISwitch()
+    private let sizeSlider = UISlider()
+    private let modeControl = UISegmentedControl(items: ["填充铺满", "完整适配", "原始大小"])
+    private var pickKind = ""
+    private let recentStack = UIStackView()
+    private let recentEmpty = UILabel()
+    private var lastBgSignature = ""
+    private var sourceButtons: [UIButton] = []
+    private let aerialCard = UIView()
+    private let aerialNameLabel = UILabel()
+    private let aerialThumb = UIImageView()
+    private let fontValueLabel = UILabel()
+    private var colorDots: [UIButton] = []
+    private let solidColors: [(name: String, hex: String)] = [
+        ("默认灰", "EDEDED"), ("米色", "E8DFCE"), ("浅蓝", "C7DCEA"),
+        ("浅绿", "CBE3C8"), ("粉色", "F3CBD8"), ("黑色", "1C1C1E"),
+    ]
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "外观设置"
+        view.backgroundColor = UIColor(red: 0.95, green: 0.95, blue: 0.97, alpha: 1)
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            title: "完成", style: .done, target: self, action: #selector(doneTapped))
+
+        let scroll = UIScrollView()
+        scroll.keyboardDismissMode = .interactive
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scroll)
+        scroll.wbPin(to: view)
+
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: scroll.topAnchor, constant: 12),
+            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            stack.bottomAnchor.constraint(equalTo: scroll.bottomAnchor, constant: -28)
+        ])
+
+        stack.addArrangedSubview(makePreview())
+        stack.addArrangedSubview(sectionHeader("最近使用", actionTitle: "管理",
+                                              action: #selector(manageRecent)))
+        stack.addArrangedSubview(makeRecentRow())
+        stack.addArrangedSubview(noteLabel(
+            "点缩略图换背景，长按删这一格。相册原文件删了的会变灰，点它提示重选。"))
+        stack.addArrangedSubview(sectionHeader("画面来源"))
+        stack.addArrangedSubview(makeSourceCard())
+        stack.addArrangedSubview(makeBgStatusRow())
+        stack.addArrangedSubview(makeAerialCard())
+        stack.addArrangedSubview(sectionHeader("声音"))
+        stack.addArrangedSubview(makeSoundCard())
+        stack.addArrangedSubview(sectionHeader("片段"))
+        stack.addArrangedSubview(makeClipCard())
+        stack.addArrangedSubview(sectionHeader("背景变暗"))
+        stack.addArrangedSubview(makeDimRow())
+        stack.addArrangedSubview(sectionHeader("填充方式"))
+        modeControl.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        modeControl.addTarget(self, action: #selector(modeChanged), for: .valueChanged)
+        stack.addArrangedSubview(modeControl)
+        stack.addArrangedSubview(sectionHeader("字体"))
+        stack.addArrangedSubview(makeFontRow())
+        stack.addArrangedSubview(sectionHeader("字号"))
+        stack.addArrangedSubview(makeSizeRow())
+        stack.addArrangedSubview(sectionHeader("纯色背景"))
+        stack.addArrangedSubview(makeColorCard())
+
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appearanceChanged),
+            name: .wbAppearanceChanged, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(refresh),
+            name: .wbAerialChanged, object: nil)
+        WBAppearance.seedRecentIfNeeded()
+        WBAerial.startMonitorIfNeeded()
+        lastBgSignature = bgSignatureExcludingDim()
+        refresh()
+    }
+
+    @objc private func doneTapped() {
+        view.endEditing(true)
+        if let nav = navigationController, nav.viewControllers.count > 1 {
+            nav.popViewController(animated: true)
+        } else {
+            dismiss(animated: true, completion: nil)
+        }
+    }
+
+    private func bgSignatureExcludingDim() -> String {
+        [WBAppearance.bgKind, WBAppearance.bgPath, "\(WBAppearance.bgVersion)",
+         WBAppearance.bgContentMode, "\(WBAppearance.bgMuted)",
+         "\(WBAppearance.bgClipStart)", "\(WBAppearance.bgClipEnd)",
+         WBAppearance.bgAudioPath].joined(separator: "|")
+    }
+
+    @objc private func appearanceChanged() {
+        let sig = bgSignatureExcludingDim()
+        if sig != lastBgSignature {
+            lastBgSignature = sig
+            previewBg.reload()
+        }
+        refresh()
+    }
+
+    // MARK: 通用小件
+
+    private func sectionHeader(_ title: String, actionTitle: String? = nil,
+                               action: Selector? = nil) -> UIView {
+        let label = UILabel()
+        label.text = title
+        label.font = UIFont.systemFont(ofSize: 13)
+        label.textColor = .gray
+        let spacer = UIView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        var views: [UIView] = [label, spacer]
+        if let actionTitle = actionTitle, let action = action {
+            let b = UIButton(type: .system)
+            b.setTitle(actionTitle, for: .normal)
+            b.titleLabel?.font = UIFont.systemFont(ofSize: 13)
+            b.addTarget(self, action: action, for: .touchUpInside)
+            views.append(b)
+        }
+        let row = UIStackView(arrangedSubviews: views)
+        row.axis = .horizontal
+        row.alignment = .center
+        return row
+    }
+
+    private func makeCard() -> (UIView, UIStackView) {
+        let card = UIView()
+        card.backgroundColor = .white
+        card.layer.cornerRadius = 14
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14)
+        ])
+        return (card, stack)
+    }
+
+    private func makeButton(_ title: String, action: Selector,
+                            destructive: Bool = false) -> UIButton {
+        let b = UIButton(type: .system)
+        b.setTitle(title, for: .normal)
+        b.titleLabel?.font = UIFont.systemFont(ofSize: 15)
+        b.setTitleColor(destructive ? WBColor.danger : WBColor.accent, for: .normal)
+        b.backgroundColor = UIColor(red: 0.93, green: 0.96, blue: 0.94, alpha: 1)
+        b.layer.cornerRadius = 9
+        b.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        b.addTarget(self, action: action, for: .touchUpInside)
+        return b
+    }
+
+    private func buttonRow(_ buttons: [UIButton]) -> UIStackView {
+        let row = UIStackView(arrangedSubviews: buttons)
+        row.axis = .horizontal
+        row.spacing = 10
+        row.distribution = .fillEqually
+        return row
+    }
+
+    private func noteLabel(_ text: String) -> UILabel {
+        let label = UILabel()
+        label.text = text
+        label.font = UIFont.systemFont(ofSize: 12)
+        label.textColor = .gray
+        label.numberOfLines = 0
+        return label
+    }
+
+    private func pillLabel(_ text: String) -> UILabel {
+        let label = UILabel()
+        label.text = text
+        label.font = UIFont.systemFont(ofSize: 12, weight: .medium)
+        label.textColor = .darkGray
+        label.backgroundColor = UIColor.white.withAlphaComponent(0.88)
+        label.layer.cornerRadius = 11
+        label.layer.masksToBounds = true
+        label.textAlignment = .center
+        return label
+    }
+
+    // MARK: 顶部大预览
+
+    private func makePreview() -> UIView {
+        let box = UIView()
+        box.layer.cornerRadius = 18
+        box.layer.masksToBounds = true
+        box.heightAnchor.constraint(equalToConstant: 232).isActive = true
+        previewBg.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(previewBg)
+        previewBg.wbPin(to: box)
+
+        let previewPill = pillLabel("预览")
+        previewPill.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(previewPill)
+        NSLayoutConstraint.activate([
+            previewPill.topAnchor.constraint(equalTo: box.topAnchor, constant: 12),
+            previewPill.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 12),
+            previewPill.widthAnchor.constraint(equalToConstant: 52),
+            previewPill.heightAnchor.constraint(equalToConstant: 24)
+        ])
+
+        let avatar = UIImageView(image: wbAvatarPlaceholder(name: "熊大", size: 72))
+        avatar.layer.cornerRadius = 18
+        avatar.clipsToBounds = true
+        avatar.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(avatar)
+        NSLayoutConstraint.activate([
+            avatar.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 14),
+            avatar.topAnchor.constraint(equalTo: box.topAnchor, constant: 86),
+            avatar.widthAnchor.constraint(equalToConstant: 36),
+            avatar.heightAnchor.constraint(equalToConstant: 36)
+        ])
+
+        for (tv, text, mine) in [(previewOther, "冰岛海岸航拍太美了！", false),
+                                 (previewMine, "是啊，周末一起去看现场吧。", true)] {
+            tv.text = text
+            tv.isEditable = false
+            tv.isSelectable = false
+            tv.isScrollEnabled = false
+            tv.backgroundColor = mine ? WBColor.bubbleMine
+                : UIColor.white.withAlphaComponent(0.95)
+            tv.layer.cornerRadius = 12
+            tv.textContainerInset = UIEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+            tv.translatesAutoresizingMaskIntoConstraints = false
+            box.addSubview(tv)
+        }
+        NSLayoutConstraint.activate([
+            previewOther.topAnchor.constraint(equalTo: avatar.topAnchor),
+            previewOther.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 8),
+            previewOther.widthAnchor.constraint(lessThanOrEqualTo: box.widthAnchor, multiplier: 0.66),
+            previewMine.topAnchor.constraint(equalTo: previewOther.bottomAnchor, constant: 14),
+            previewMine.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -14),
+            previewMine.widthAnchor.constraint(lessThanOrEqualTo: box.widthAnchor, multiplier: 0.72)
+        ])
+
+        previewKindPill.font = UIFont.systemFont(ofSize: 12, weight: .medium)
+        previewKindPill.textColor = .darkGray
+        previewKindPill.backgroundColor = UIColor.white.withAlphaComponent(0.88)
+        previewKindPill.layer.cornerRadius = 11
+        previewKindPill.layer.masksToBounds = true
+        previewKindPill.textAlignment = .center
+        previewKindPill.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(previewKindPill)
+        NSLayoutConstraint.activate([
+            previewKindPill.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -12),
+            previewKindPill.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -12),
+            previewKindPill.heightAnchor.constraint(equalToConstant: 24),
+            previewKindPill.widthAnchor.constraint(greaterThanOrEqualToConstant: 86)
+        ])
+        return box
+    }
+
+    // MARK: 最近使用
+
+    private func makeRecentRow() -> UIView {
+        let wrap = UIView()
+        recentEmpty.text = "还没用过背景，选一个图片/视频、在线链接或航拍后会出现在这里。"
+        recentEmpty.font = UIFont.systemFont(ofSize: 13)
+        recentEmpty.textColor = .gray
+        recentEmpty.numberOfLines = 0
+        recentEmpty.translatesAutoresizingMaskIntoConstraints = false
+        wrap.addSubview(recentEmpty)
+        let scroll = UIScrollView()
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        wrap.addSubview(scroll)
+        recentStack.axis = .horizontal
+        recentStack.alignment = .center
+        recentStack.spacing = 8
+        recentStack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(recentStack)
+        NSLayoutConstraint.activate([
+            wrap.heightAnchor.constraint(equalToConstant: 68),
+            recentEmpty.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 8),
+            recentEmpty.leadingAnchor.constraint(equalTo: wrap.leadingAnchor),
+            recentEmpty.trailingAnchor.constraint(equalTo: wrap.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: wrap.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: wrap.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: wrap.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: wrap.bottomAnchor),
+            recentStack.topAnchor.constraint(equalTo: scroll.topAnchor),
+            recentStack.leadingAnchor.constraint(equalTo: scroll.leadingAnchor),
+            recentStack.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
+            recentStack.bottomAnchor.constraint(equalTo: scroll.bottomAnchor),
+            recentStack.heightAnchor.constraint(equalTo: scroll.heightAnchor)
+        ])
+        return wrap
+    }
+
+    private func rebuildRecentThumbs() {
+        for v in recentStack.arrangedSubviews {
+            recentStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        let list = WBAppearance.recentBgs
+        recentEmpty.isHidden = !list.isEmpty
+        for (i, entry) in list.enumerated() {
+            let b = UIButton(type: .custom)
+            b.tag = i
+            b.layer.cornerRadius = 10
+            b.clipsToBounds = true
+            b.backgroundColor = UIColor(white: 0.9, alpha: 1)
+            b.widthAnchor.constraint(equalToConstant: 104).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 62).isActive = true
+            if !entry.thumbPath.isEmpty,
+               let img = UIImage(contentsOfFile: entry.thumbPath) {
+                b.setBackgroundImage(img, for: .normal)
+            }
+            let missing = !WBAppearance.bgPathExists(entry.path)
+            if missing {
+                b.backgroundColor = UIColor(white: 0.75, alpha: 1)
+                b.setBackgroundImage(nil, for: .normal)
+                b.alpha = 0.55
+                b.setTitle("已删", for: .normal)
+                b.setTitleColor(.darkGray, for: .normal)
+                b.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .bold)
+            } else if entry.kind == "video" || entry.kind == "aerial" {
+                b.setTitle("▶", for: .normal)
+                b.setTitleColor(.white, for: .normal)
+                b.titleLabel?.font = UIFont.systemFont(ofSize: 20, weight: .bold)
+                b.titleLabel?.layer.shadowColor = UIColor.black.cgColor
+                b.titleLabel?.layer.shadowOpacity = 0.8
+                b.titleLabel?.layer.shadowRadius = 3
+                b.titleLabel?.layer.shadowOffset = .zero
+            }
+            if entry.path == WBAppearance.bgPath && entry.kind == WBAppearance.bgKind {
+                b.layer.borderWidth = 3
+                b.layer.borderColor = UIColor(red: 0.16, green: 0.75, blue: 0.35, alpha: 1).cgColor
+                let check = UILabel()
+                check.text = "✓"
+                check.font = UIFont.systemFont(ofSize: 12, weight: .bold)
+                check.textColor = .white
+                check.backgroundColor = UIColor(red: 0.16, green: 0.75, blue: 0.35, alpha: 1)
+                check.textAlignment = .center
+                check.layer.cornerRadius = 9
+                check.layer.masksToBounds = true
+                check.translatesAutoresizingMaskIntoConstraints = false
+                b.addSubview(check)
+                NSLayoutConstraint.activate([
+                    check.topAnchor.constraint(equalTo: b.topAnchor, constant: 4),
+                    check.trailingAnchor.constraint(equalTo: b.trailingAnchor, constant: -4),
+                    check.widthAnchor.constraint(equalToConstant: 18),
+                    check.heightAnchor.constraint(equalToConstant: 18)
+                ])
+            }
+            b.addTarget(self, action: #selector(recentTapped(_:)), for: .touchUpInside)
+            let lp = UILongPressGestureRecognizer(
+                target: self, action: #selector(recentLongPressed(_:)))
+            b.addGestureRecognizer(lp)
+            recentStack.addArrangedSubview(b)
+        }
+    }
+
+    @objc private func recentTapped(_ sender: UIButton) {
+        let list = WBAppearance.recentBgs
+        guard list.indices.contains(sender.tag) else { return }
+        let entry = list[sender.tag]
+        if !WBAppearance.bgPathExists(entry.path) {
+            wbAlert("原文件已删",
+                    "相册里的原\(entry.kind == "video" ? "视频" : "图片")删了，"
+                    + "这个背景用不了了，请重新选一个背景。"
+                    + "长按这个灰缩略图可以把这一格删掉。")
+            return
+        }
+        WBAppearance.applyRecent(entry)
+    }
+
+    @objc private func recentLongPressed(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, let b = gesture.view as? UIButton else { return }
+        let list = WBAppearance.recentBgs
+        guard list.indices.contains(b.tag) else { return }
+        WBAppearance.removeRecent(list[b.tag])
+        wbToast("这一格背景删了")
+    }
+
+    @objc private func manageRecent() {
+        let a = UIAlertController(
+            title: "最近背景",
+            message: "点缩略图换背景，长按删一格。最多留 6 个，新的进来最旧的自动删。",
+            preferredStyle: .actionSheet)
+        a.addAction(UIAlertAction(title: "清除全部最近背景", style: .destructive) { _ in
+            WBAppearance.clearAllRecent()
+            self.wbToast("最近背景全清了")
+        })
+        a.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        if let pop = a.popoverPresentationController {
+            pop.sourceView = view
+            pop.sourceRect = CGRect(x: view.bounds.width - 60, y: 120, width: 1, height: 1)
+        }
+        present(a, animated: true, completion: nil)
+    }
+
+    // MARK: 画面来源四格
+
+    private func makeSourceCard() -> UIView {
+        let (card, stack) = makeCard()
+        let sources: [(icon: String, color: UIColor, title: String, sub: String, action: Selector)] = [
+            ("photo.fill", UIColor(red: 0.15, green: 0.45, blue: 0.95, alpha: 1),
+             "本地图片", "", #selector(pickImage)),
+            ("video.fill", UIColor(red: 0.55, green: 0.35, blue: 0.90, alpha: 1),
+             "本地视频", "", #selector(pickVideo)),
+            ("link", UIColor(red: 0.15, green: 0.45, blue: 0.95, alpha: 1),
+             "在线链接", "", #selector(applyOnlineBgPrompt)),
+            ("globe", UIColor(red: 0.10, green: 0.60, blue: 0.45, alpha: 1),
+             "航拍轮播", "Apple TV 航拍\n自动轮播", #selector(pickAerial)),
+        ]
+        var buttons: [UIButton] = []
+        for (i, s) in sources.enumerated() {
+            let b = UIButton(type: .custom)
+            b.tag = i
+            b.layer.cornerRadius = 12
+            b.heightAnchor.constraint(equalToConstant: 108).isActive = true
+            let iconBox = UIView()
+            iconBox.backgroundColor = UIColor(red: 0.94, green: 0.95, blue: 0.97, alpha: 1)
+            iconBox.layer.cornerRadius = 12
+            iconBox.isUserInteractionEnabled = false
+            iconBox.translatesAutoresizingMaskIntoConstraints = false
+            b.addSubview(iconBox)
+            let icon = UIImageView(image: UIImage(systemName: s.icon))
+            icon.tintColor = s.color
+            icon.contentMode = .scaleAspectFit
+            icon.isUserInteractionEnabled = false
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            iconBox.addSubview(icon)
+            let title = UILabel()
+            title.text = s.title
+            title.font = UIFont.systemFont(ofSize: 14, weight: .medium)
+            title.textAlignment = .center
+            title.isUserInteractionEnabled = false
+            title.translatesAutoresizingMaskIntoConstraints = false
+            b.addSubview(title)
+            let sub = UILabel()
+            sub.text = s.sub
+            sub.font = UIFont.systemFont(ofSize: 10)
+            sub.textColor = .gray
+            sub.textAlignment = .center
+            sub.numberOfLines = 2
+            sub.isUserInteractionEnabled = false
+            sub.translatesAutoresizingMaskIntoConstraints = false
+            b.addSubview(sub)
+            NSLayoutConstraint.activate([
+                iconBox.topAnchor.constraint(equalTo: b.topAnchor, constant: 10),
+                iconBox.centerXAnchor.constraint(equalTo: b.centerXAnchor),
+                iconBox.widthAnchor.constraint(equalToConstant: 48),
+                iconBox.heightAnchor.constraint(equalToConstant: 48),
+                icon.centerXAnchor.constraint(equalTo: iconBox.centerXAnchor),
+                icon.centerYAnchor.constraint(equalTo: iconBox.centerYAnchor),
+                icon.widthAnchor.constraint(equalToConstant: 28),
+                icon.heightAnchor.constraint(equalToConstant: 28),
+                title.topAnchor.constraint(equalTo: iconBox.bottomAnchor, constant: 6),
+                title.leadingAnchor.constraint(equalTo: b.leadingAnchor, constant: 2),
+                title.trailingAnchor.constraint(equalTo: b.trailingAnchor, constant: -2),
+                sub.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 2),
+                sub.leadingAnchor.constraint(equalTo: b.leadingAnchor, constant: 2),
+                sub.trailingAnchor.constraint(equalTo: b.trailingAnchor, constant: -2),
+            ])
+            b.addTarget(self, action: s.action, for: .touchUpInside)
+            sourceButtons.append(b)
+            buttons.append(b)
+        }
+        let row = UIStackView(arrangedSubviews: buttons)
+        row.axis = .horizontal
+        row.spacing = 6
+        row.distribution = .fillEqually
+        stack.addArrangedSubview(row)
+        return card
+    }
+
+    private func makeBgStatusRow() -> UIView {
+        bgStatus.font = UIFont.systemFont(ofSize: 13)
+        bgStatus.textColor = .darkGray
+        bgStatus.numberOfLines = 0
+        let clear = UIButton(type: .system)
+        clear.setTitle("清除背景", for: .normal)
+        clear.titleLabel?.font = UIFont.systemFont(ofSize: 13)
+        clear.setTitleColor(WBColor.danger, for: .normal)
+        clear.addTarget(self, action: #selector(clearBg), for: .touchUpInside)
+        clear.setContentHuggingPriority(.required, for: .horizontal)
+        let row = UIStackView(arrangedSubviews: [bgStatus, clear])
+        row.axis = .horizontal
+        row.spacing = 10
+        row.alignment = .center
+        return row
+    }
+
+    // MARK: 航拍专属卡（仅 WiFi + 当前航拍换一段）
+
+    private func makeAerialCard() -> UIView {
+        aerialCard.backgroundColor = .white
+        aerialCard.layer.cornerRadius = 14
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        aerialCard.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: aerialCard.topAnchor, constant: 14),
+            stack.leadingAnchor.constraint(equalTo: aerialCard.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: aerialCard.trailingAnchor, constant: -16),
+            stack.bottomAnchor.constraint(equalTo: aerialCard.bottomAnchor, constant: -14)
+        ])
+        let wifiTitle = UILabel()
+        wifiTitle.text = "仅WiFi播放航拍"
+        wifiTitle.font = UIFont.systemFont(ofSize: 15)
+        wifiSwitch.onTintColor = UIColor(red: 0.16, green: 0.75, blue: 0.35, alpha: 1)
+        wifiSwitch.addTarget(self, action: #selector(wifiToggled), for: .valueChanged)
+        let spacer1 = UIView()
+        spacer1.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let wifiRow = UIStackView(arrangedSubviews: [wifiTitle, spacer1, wifiSwitch])
+        wifiRow.axis = .horizontal
+        wifiRow.alignment = .center
+        stack.addArrangedSubview(wifiRow)
+
+        let divider = UIView()
+        divider.backgroundColor = UIColor(white: 0.92, alpha: 1)
+        divider.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        stack.addArrangedSubview(divider)
+
+        let currentTitle = UILabel()
+        currentTitle.text = "当前航拍"
+        currentTitle.font = UIFont.systemFont(ofSize: 15)
+        aerialThumb.layer.cornerRadius = 8
+        aerialThumb.clipsToBounds = true
+        aerialThumb.contentMode = .scaleAspectFill
+        aerialThumb.backgroundColor = UIColor(red: 0.15, green: 0.45, blue: 0.70, alpha: 1)
+        aerialThumb.widthAnchor.constraint(equalToConstant: 56).isActive = true
+        aerialThumb.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        aerialNameLabel.font = UIFont.systemFont(ofSize: 15, weight: .medium)
+        aerialNameLabel.numberOfLines = 1
+        let aerialSub = UILabel()
+        aerialSub.text = "Apple TV 航拍"
+        aerialSub.font = UIFont.systemFont(ofSize: 12)
+        aerialSub.textColor = .gray
+        let nameStack = UIStackView(arrangedSubviews: [aerialNameLabel, aerialSub])
+        nameStack.axis = .vertical
+        nameStack.spacing = 2
+        let next = UIButton(type: .system)
+        next.setTitle("换一段", for: .normal)
+        next.titleLabel?.font = UIFont.systemFont(ofSize: 14)
+        next.backgroundColor = UIColor(red: 0.93, green: 0.94, blue: 0.97, alpha: 1)
+        next.layer.cornerRadius = 9
+        next.widthAnchor.constraint(equalToConstant: 72).isActive = true
+        next.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        next.addTarget(self, action: #selector(nextAerial), for: .touchUpInside)
+        let spacer2 = UIView()
+        spacer2.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let currentRow = UIStackView(arrangedSubviews:
+            [currentTitle, aerialThumb, nameStack, spacer2, next])
+        currentRow.axis = .horizontal
+        currentRow.spacing = 10
+        currentRow.alignment = .center
+        stack.addArrangedSubview(currentRow)
+        return aerialCard
+    }
+
+    @objc private func wifiToggled() {
+        WBAerial.wifiOnly = wifiSwitch.isOn
+        wbToast(wifiSwitch.isOn ? "航拍只在 WiFi 下播" : "航拍流量下也播")
+        refresh()
+    }
+
+    @objc private func nextAerial() {
+        WBAerial.advance()
+        refresh()
+    }
+
+    @objc private func pickAerial() {
+        WBAppearance.setAerialBackground()
+        wbToast(WBAerial.canPlayNow ? "航拍轮播设好了" : "航拍设好了，连上 WiFi 自动播")
+        refresh()
+    }
+
+    // MARK: 声音
+
+    private func makeSoundCard() -> UIView {
+        let (card, stack) = makeCard()
+        let title = UILabel()
+        title.text = "声音"
+        title.font = UIFont.systemFont(ofSize: 15)
+        soundSwitch.onTintColor = UIColor(red: 0.16, green: 0.75, blue: 0.35, alpha: 1)
+        soundSwitch.addTarget(self, action: #selector(soundToggled), for: .valueChanged)
+        let spacer = UIView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let switchRow = UIStackView(arrangedSubviews: [title, spacer, soundSwitch])
+        switchRow.axis = .horizontal
+        switchRow.alignment = .center
+        stack.addArrangedSubview(switchRow)
+
+        audioStatus.font = UIFont.systemFont(ofSize: 13)
+        audioStatus.textColor = .darkGray
+        audioStatus.numberOfLines = 0
+        stack.addArrangedSubview(audioStatus)
+        stack.addArrangedSubview(buttonRow([
+            makeButton("本地选声音", action: #selector(pickAudio)),
+            makeButton("清除单独声音", action: #selector(clearAudio), destructive: true)
+        ]))
+        onlineAudioField.placeholder = "在线声音链接 https://…"
+        onlineAudioField.font = UIFont.systemFont(ofSize: 14)
+        onlineAudioField.keyboardType = .URL
+        onlineAudioField.autocapitalizationType = .none
+        onlineAudioField.autocorrectionType = .no
+        onlineAudioField.borderStyle = .roundedRect
+        onlineAudioField.delegate = self
+        onlineAudioField.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        let applyAudio = makeButton("应用", action: #selector(applyOnlineAudio))
+        applyAudio.widthAnchor.constraint(equalToConstant: 76).isActive = true
+        let audioRow = UIStackView(arrangedSubviews: [onlineAudioField, applyAudio])
+        audioRow.axis = .horizontal
+        audioRow.spacing = 10
+        stack.addArrangedSubview(audioRow)
+        stack.addArrangedSubview(noteLabel(
+            "画面和声音分开选、自由组合：航拍没声音，单独声音该播还播；"
+            + "不选单独声音时，声音跟背景视频走。"))
+        return card
+    }
+
+    @objc private func soundToggled() {
+        WBAppearance.bgMuted = !soundSwitch.isOn
+        wbToast(soundSwitch.isOn ? "背景声音开了" : "背景静音了")
+    }
+
+    @objc private func pickAudio() {
+        let picker = UIDocumentPickerViewController(
+            documentTypes: ["public.audio", "public.movie"], in: .import)
+        picker.delegate = self
+        present(picker, animated: true, completion: nil)
+    }
+
+    @objc private func clearAudio() {
+        WBAppearance.clearSeparateAudio()
+        wbToast("单独背景声音清除了")
+    }
+
+    @objc private func applyOnlineAudio() {
+        let text = (onlineAudioField.text ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { wbToast("先粘贴在线声音链接"); return }
+        view.endEditing(true)
+        audioStatus.text = "正在下载背景声音…"
+        WBAppearance.setOnlineAudio(urlString: text) { [weak self] _, msg in
+            self?.refresh()
+            self?.wbToast(msg)
+        }
+    }
+
+    // MARK: 片段
+
+    private func makeClipCard() -> UIView {
+        let (card, stack) = makeCard()
+        let startTitle = UILabel()
+        startTitle.text = "开始"
+        startTitle.font = UIFont.systemFont(ofSize: 15)
+        let endTitle = UILabel()
+        endTitle.text = "结束"
+        endTitle.font = UIFont.systemFont(ofSize: 15)
+        for (field, placeholder) in [(clipStartField, "00:00"),
+                                     (clipEndField, "00:00，0=整段")] {
+            field.placeholder = placeholder
+            field.font = UIFont.systemFont(ofSize: 15)
+            field.textAlignment = .center
+            field.keyboardType = .numbersAndPunctuation
+            field.backgroundColor = UIColor(red: 0.94, green: 0.94, blue: 0.96, alpha: 1)
+            field.layer.cornerRadius = 9
+            field.delegate = self
+            field.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        }
+        clipStartField.text = WBAppearance.bgClipStart > 0
+            ? formatClip(WBAppearance.bgClipStart) : ""
+        clipEndField.text = WBAppearance.bgClipEnd > 0
+            ? formatClip(WBAppearance.bgClipEnd) : ""
+        let dash = UILabel()
+        dash.text = "—"
+        dash.textColor = .gray
+        let row = UIStackView(arrangedSubviews:
+            [startTitle, clipStartField, dash, endTitle, clipEndField])
+        row.axis = .horizontal
+        row.spacing = 8
+        row.alignment = .center
+        stack.addArrangedSubview(row)
+        // 等宽约束等输入框进了层级再激活，没进层级激活会闪退
+        clipStartField.widthAnchor.constraint(equalTo: clipEndField.widthAnchor).isActive = true
+        stack.addArrangedSubview(noteLabel(
+            "仅对本地/在线视频生效，航拍整段播完自动换下一段。填秒数或分:秒都行。"))
+        stack.addArrangedSubview(buttonRow([
+            makeButton("只循环这一段", action: #selector(applyClip)),
+            makeButton("整段循环", action: #selector(clearClip))
+        ]))
+        return card
+    }
+
+    private func formatClip(_ v: Double) -> String {
+        let total = Int(v.rounded())
+        return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+
+    private func parseClip(_ text: String?) -> Double {
+        let t = (text ?? "").trimmingCharacters(in: .whitespaces)
+        if t.contains(":") {
+            let parts = t.split(separator: ":").compactMap { Double($0) }
+            if parts.count == 2 { return parts[0] * 60 + parts[1] }
+            return 0
+        }
+        return Double(t) ?? 0
+    }
+
+    @objc private func applyClip() {
+        view.endEditing(true)
+        let start = parseClip(clipStartField.text)
+        let end = parseClip(clipEndField.text)
+        if end > 0 && end <= start {
+            wbAlert("起止不对", "结束要比开始大，结束填 0 就是整段循环。")
+            return
+        }
+        WBAppearance.bgClipStart = max(0, start)
+        WBAppearance.bgClipEnd = max(0, end)
+        wbToast(end > 0 ? "背景只循环 \(formatClip(start)) 到 \(formatClip(end))"
+                        : "背景整段循环")
+    }
+
+    @objc private func clearClip() {
+        view.endEditing(true)
+        clipStartField.text = ""
+        clipEndField.text = ""
+        WBAppearance.bgClipStart = 0
+        WBAppearance.bgClipEnd = 0
+        wbToast("背景整段循环")
+    }
+
+    // MARK: 变暗 / 填充 / 字体 / 字号 / 纯色
+
+    private func makeDimRow() -> UIView {
+        let sun = UIImageView(image: UIImage(systemName: "sun.min.fill"))
+        sun.tintColor = .gray
+        let moon = UIImageView(image: UIImage(systemName: "moon.fill"))
+        moon.tintColor = .gray
+        dimSlider.minimumValue = 0
+        dimSlider.maximumValue = 0.8
+        dimSlider.value = Float(WBAppearance.bgDim)
+        dimSlider.addTarget(self, action: #selector(dimChanging), for: .valueChanged)
+        dimSlider.addTarget(self, action: #selector(dimCommitted),
+                            for: [.touchUpInside, .touchUpOutside])
+        let row = UIStackView(arrangedSubviews: [sun, dimSlider, moon])
+        row.axis = .horizontal
+        row.spacing = 10
+        row.alignment = .center
+        return row
+    }
+
+    @objc private func dimChanging() {
+        previewBg.applyDim(CGFloat(dimSlider.value))
+    }
+
+    @objc private func dimCommitted() {
+        WBAppearance.bgDim = CGFloat(dimSlider.value)
+    }
+
+    @objc private func modeChanged() {
+        let modes = ["fill", "fit", "original"]
+        guard modes.indices.contains(modeControl.selectedSegmentIndex) else { return }
+        WBAppearance.bgContentMode = modes[modeControl.selectedSegmentIndex]
+    }
+
+    private func makeFontRow() -> UIView {
+        let (card, stack) = makeCard()
+        let title = UILabel()
+        title.text = "字体"
+        title.font = UIFont.systemFont(ofSize: 15)
+        fontValueLabel.font = UIFont.systemFont(ofSize: 15)
+        fontValueLabel.textColor = .gray
+        let chevron = UIImageView(image: UIImage(systemName: "chevron.right"))
+        chevron.tintColor = .lightGray
+        let spacer = UIView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let row = UIStackView(arrangedSubviews: [title, spacer, fontValueLabel, chevron])
+        row.axis = .horizontal
+        row.spacing = 8
+        row.alignment = .center
+        stack.addArrangedSubview(row)
+        let tap = UITapGestureRecognizer(target: self, action: #selector(pickFont))
+        card.addGestureRecognizer(tap)
+        return card
+    }
+
+    @objc private func pickFont() {
+        let a = UIAlertController(title: "选字体", message: nil,
+                                  preferredStyle: .actionSheet)
+        for choice in WBAppearance.fontChoices {
+            let selected = choice.name == WBAppearance.fontName
+            a.addAction(UIAlertAction(
+                title: (selected ? "✓ " : "") + choice.label, style: .default) { _ in
+                WBAppearance.fontName = choice.name
+            })
+        }
+        a.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        if let pop = a.popoverPresentationController {
+            pop.sourceView = view
+            pop.sourceRect = CGRect(x: view.bounds.width / 2,
+                                    y: view.bounds.height - 120, width: 1, height: 1)
+        }
+        present(a, animated: true, completion: nil)
+    }
+
+    private func makeSizeRow() -> UIView {
+        let small = UILabel()
+        small.text = "A"
+        small.font = UIFont.systemFont(ofSize: 13)
+        small.textColor = .gray
+        let big = UILabel()
+        big.text = "A"
+        big.font = UIFont.systemFont(ofSize: 22)
+        big.textColor = .gray
+        sizeSlider.minimumValue = 14
+        sizeSlider.maximumValue = 22
+        sizeSlider.value = Float(WBAppearance.fontSize)
+        sizeSlider.addTarget(self, action: #selector(sizeChanging), for: .valueChanged)
+        sizeSlider.addTarget(self, action: #selector(sizeCommitted),
+                             for: [.touchUpInside, .touchUpOutside])
+        let row = UIStackView(arrangedSubviews: [small, sizeSlider, big])
+        row.axis = .horizontal
+        row.spacing = 10
+        row.alignment = .center
+        return row
+    }
+
+    @objc private func sizeChanging() {
+        let size = CGFloat(sizeSlider.value.rounded())
+        previewOther.font = WBAppearance.font(size: size)
+        previewMine.font = WBAppearance.font(size: size)
+    }
+
+    @objc private func sizeCommitted() {
+        WBAppearance.fontSize = CGFloat(sizeSlider.value.rounded())
+    }
+
+    private func makeColorCard() -> UIView {
+        let (card, stack) = makeCard()
+        let title = UILabel()
+        title.text = "纯色背景"
+        title.font = UIFont.systemFont(ofSize: 15)
+        var views: [UIView] = [title]
+        let spacer = UIView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        views.append(spacer)
+        for (i, c) in solidColors.enumerated() {
+            let dot = UIButton(type: .custom)
+            dot.tag = i
+            dot.backgroundColor = WBAppearance.colorFromHex(c.hex)
+            dot.layer.cornerRadius = 15
+            dot.layer.borderWidth = 1
+            dot.layer.borderColor = UIColor(white: 0.85, alpha: 1).cgColor
+            dot.widthAnchor.constraint(equalToConstant: 30).isActive = true
+            dot.heightAnchor.constraint(equalToConstant: 30).isActive = true
+            dot.addTarget(self, action: #selector(colorTapped(_:)), for: .touchUpInside)
+            colorDots.append(dot)
+            views.append(dot)
+        }
+        let row = UIStackView(arrangedSubviews: views)
+        row.axis = .horizontal
+        row.spacing = 8
+        row.alignment = .center
+        stack.addArrangedSubview(row)
+        return card
+    }
+
+    @objc private func colorTapped(_ sender: UIButton) {
+        guard solidColors.indices.contains(sender.tag) else { return }
+        let c = solidColors[sender.tag]
+        WBAppearance.setColorBackground(hex: c.hex, name: c.name)
+        wbToast("纯色背景：\(c.name)")
+        refresh()
+    }
+
+    // MARK: 画面来源动作
+
+    @objc private func pickImage() { pickBackground(kind: "image") }
+    @objc private func pickVideo() { pickBackground(kind: "video") }
+
+    private func pickBackground(kind: String) {
+        pickKind = kind
+        let picker = UIImagePickerController()
+        picker.sourceType = .photoLibrary
+        picker.mediaTypes = kind == "video" ? ["public.movie"] : ["public.image"]
+        picker.videoQuality = .typeHigh
+        picker.videoExportPreset = AVAssetExportPresetPassthrough
+        picker.delegate = self
+        present(picker, animated: true, completion: nil)
+    }
+
+    @objc private func clearBg() {
+        WBAppearance.clearBackground()
+        wbToast("背景清除了")
+        refresh()
+    }
+
+    @objc private func applyOnlineBgPrompt() {
+        let a = UIAlertController(
+            title: "在线链接背景",
+            message: "粘贴图片/视频链接，要以 .mp4/.mov 或 .jpg/.png 结尾，下载缓存进 App。",
+            preferredStyle: .alert)
+        a.addTextField { field in
+            field.placeholder = "https://…"
+            field.keyboardType = .URL
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+        }
+        a.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        a.addAction(UIAlertAction(title: "应用", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            let text = (a.textFields?.first?.text ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { self.wbToast("先粘贴在线链接"); return }
+            self.bgStatus.text = "正在下载背景…"
+            WBAppearance.setOnlineBackground(urlString: text) { [weak self] _, msg in
+                self?.refresh()
+                self?.wbToast(msg)
+            }
+        })
+        present(a, animated: true, completion: nil)
+    }
+
+    // MARK: 刷新显示
+
+    @objc private func refresh() {
+        rebuildRecentThumbs()
+        let kind = WBAppearance.bgKind
+        switch kind {
+        case "aerial":
+            let name = WBAerial.current?.name ?? ""
+            bgStatus.text = "现在：航拍轮播（\(name)）"
+                + (WBAerial.statusText.isEmpty ? "" : "。\(WBAerial.statusText)")
+            previewKindPill.text = "▶ 航拍视频"
+        case "color":
+            bgStatus.text = "现在：纯色背景（\(WBAppearance.bgSource)）"
+            previewKindPill.text = "纯色背景"
+        case "video", "image":
+            if WBAppearance.hasBackground {
+                bgStatus.text = "现在：\(kind == "video" ? "视频" : "图片")背景（\(WBAppearance.bgSource)）"
+            } else {
+                bgStatus.text = "现在：原文件已删，背景用不了了，请重新选一个"
+            }
+            previewKindPill.text = kind == "video" ? "▶ 视频背景" : "图片背景"
+        default:
+            bgStatus.text = "现在：没设背景"
+            previewKindPill.text = "没设背景"
+        }
+        // 画面来源选中框
+        let selectedSource: Int
+        if kind == "aerial" {
+            selectedSource = 3
+        } else if WBAppearance.bgSource.hasPrefix("http") {
+            selectedSource = 2
+        } else if kind == "video" {
+            selectedSource = 1
+        } else if kind == "image" {
+            selectedSource = 0
+        } else {
+            selectedSource = -1
+        }
+        for (i, b) in sourceButtons.enumerated() {
+            let selected = i == selectedSource
+            b.layer.borderWidth = selected ? 2.5 : 0
+            b.layer.borderColor = UIColor(red: 0.16, green: 0.75, blue: 0.35, alpha: 1).cgColor
+            // 选中打勾
+            b.subviews.filter { $0.tag == 999 }.forEach { $0.removeFromSuperview() }
+            if selected {
+                let check = UILabel()
+                check.tag = 999
+                check.text = "✓"
+                check.font = UIFont.systemFont(ofSize: 12, weight: .bold)
+                check.textColor = .white
+                check.backgroundColor = UIColor(red: 0.16, green: 0.75, blue: 0.35, alpha: 1)
+                check.textAlignment = .center
+                check.layer.cornerRadius = 10
+                check.layer.masksToBounds = true
+                check.isUserInteractionEnabled = false
+                check.translatesAutoresizingMaskIntoConstraints = false
+                b.addSubview(check)
+                NSLayoutConstraint.activate([
+                    check.topAnchor.constraint(equalTo: b.topAnchor, constant: 4),
+                    check.trailingAnchor.constraint(equalTo: b.trailingAnchor, constant: -4),
+                    check.widthAnchor.constraint(equalToConstant: 20),
+                    check.heightAnchor.constraint(equalToConstant: 20)
+                ])
+            }
+        }
+        aerialCard.isHidden = kind != "aerial"
+        wifiSwitch.isOn = WBAerial.wifiOnly
+        aerialNameLabel.text = WBAerial.current?.name ?? "航拍"
+        if let entry = WBAppearance.recentBgs.first(where: { $0.kind == "aerial" }),
+           !entry.thumbPath.isEmpty {
+            aerialThumb.image = UIImage(contentsOfFile: entry.thumbPath)
+        }
+        if WBAppearance.hasSeparateAudio {
+            audioStatus.text = "现在：单独声音（\(WBAppearance.bgAudioSource)），画面静音、播这个声音"
+        } else if kind == "video" && WBAppearance.hasBackground {
+            audioStatus.text = "现在：没单独选声音，声音跟背景视频走"
+        } else {
+            audioStatus.text = "现在：没单独选声音"
+        }
+        soundSwitch.isOn = !WBAppearance.bgMuted
+        modeControl.selectedSegmentIndex = ["fill", "fit", "original"]
+            .firstIndex(of: WBAppearance.bgContentMode) ?? 0
+        if !dimSlider.isTracking { dimSlider.value = Float(WBAppearance.bgDim) }
+        if !sizeSlider.isTracking { sizeSlider.value = Float(WBAppearance.fontSize) }
+        previewOther.font = WBAppearance.font(size: WBAppearance.fontSize)
+        previewMine.font = WBAppearance.font(size: WBAppearance.fontSize)
+        fontValueLabel.text = WBAppearance.fontChoices
+            .first(where: { $0.name == WBAppearance.fontName })?.label ?? "系统默认"
+        if WBAppearance.fontName.isEmpty { fontValueLabel.text = "系统默认" }
+        for (i, dot) in colorDots.enumerated() {
+            let selected = kind == "color"
+                && WBAppearance.bgPath == solidColors[i].hex
+            dot.setTitle(selected ? "✓" : "", for: .normal)
+            dot.setTitleColor(solidColors[i].hex == "1C1C1E" ? .white : WBColor.accent,
+                              for: .normal)
+            dot.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .bold)
+            dot.layer.borderWidth = selected ? 2.5 : 1
+            dot.layer.borderColor = (selected
+                ? UIColor(red: 0.16, green: 0.75, blue: 0.35, alpha: 1)
+                : UIColor(white: 0.85, alpha: 1)).cgColor
+        }
+    }
+
+    // MARK: 选文件回调
+
+    func imagePickerController(_ picker: UIImagePickerController,
+                               didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        picker.dismiss(animated: true, completion: nil)
+        let kind = pickKind
+        pickKind = ""
+        if let asset = info[.phAsset] as? PHAsset {
+            WBAppearance.setAlbumBackground(
+                identifier: asset.localIdentifier,
+                kind: asset.mediaType == .video ? "video" : "image")
+            refresh()
+            wbToast(asset.mediaType == .video ? "视频背景设好了（相册原文件，不压缩）"
+                                               : "图片背景设好了（相册原文件，不压缩）")
+        } else if kind == "video", let url = info[.mediaURL] as? URL {
+            bgStatus.text = "正在设视频背景…"
+            WBAppearance.setLocalBackground(from: url, kind: "video") { [weak self] ok in
+                self?.refresh()
+                self?.wbToast(ok ? "视频背景设好了" : "视频背景没设成，换一个试试")
+            }
+        } else if let image = info[.originalImage] as? UIImage {
+            WBAppearance.setLocalImage(image) { [weak self] ok in
+                self?.refresh()
+                self?.wbToast(ok ? "图片背景设好了" : "图片背景没设成")
+            }
+        } else {
+            wbToast("没选到，背景没改")
+        }
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        pickKind = ""
+        picker.dismiss(animated: true, completion: nil)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController,
+                        didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else { return }
+        audioStatus.text = "正在设背景声音…"
+        WBAppearance.setLocalAudio(from: url) { [weak self] ok in
+            self?.refresh()
+            self?.wbToast(ok ? "背景声音设好了，和画面分开播" : "背景声音没设成，换一个文件试试")
+        }
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        textField.resignFirstResponder()
+        return true
+    }
+}

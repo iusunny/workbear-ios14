@@ -564,8 +564,10 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private func updateTitleCount() {
         if isDM { return }
         let n = EmployeeStore.shared.employees.count
-        // 群聊人数：员工 + 老板自己，像微信那样标题后面带人数
+        // 群聊标题：大标题「群聊」，下面小字「N位成员」（员工 + 老板自己）
         title = n > 0 ? "群聊（\(n + 1)）" : "群聊"
+        navigationItem.titleView = wbTitleView(
+            title: "群聊", subtitle: n > 0 ? "\(n + 1)位成员" : "")
     }
 
     private var lastBgSignature = ""
