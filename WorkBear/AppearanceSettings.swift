@@ -411,6 +411,16 @@ final class WBAppearanceSettingsViewController: UIViewController,
         refresh()
     }
 
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        previewBg.setActive(true)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        previewBg.setActive(false)
+    }
+
     @objc private func doneTapped() {
         view.endEditing(true)
         if let nav = navigationController, nav.viewControllers.count > 1 {

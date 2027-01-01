@@ -637,25 +637,191 @@ enum WBAppearance {
     }
 }
 
-/// 聊天背景层：图片铺满；视频静音循环，不出声、不挡消息（不吃点击）
+/// 全局共用背景播放器（老板 2027-01-01 定：背景全局一份共用，只播当前页）。
+/// 以前群聊、私聊、预览各有一个播放器，进私聊时群聊那份还在播，
+/// 画面声音叠一起。现在全 App 只有这一份：视频一个 AVPlayer、
+/// 单独声音一个 AVAudioPlayer、航拍一个共用播放器。
+/// 每个页面只挂一层画面（AVPlayerLayer），当前页出现才播，
+/// 离开当前页就停，回来接着原进度播，不重头、不叠加。
+final class WBSharedBackground {
+    static let shared = WBSharedBackground()
+    let videoPlayer = AVPlayer()
+    private(set) var videoNaturalSize: CGSize = .zero
+    private var audioPlayer: AVAudioPlayer?
+    private var endObserver: NSObjectProtocol?
+    private var timeObserver: Any?
+    private var loadedSignature = ""
+    private var loadedAudioPath = ""
+    private var loadGeneration = 0
+    /// 当前有几个页面在看背景（当前页出现 +1，离开 -1），0 就全停
+    private(set) var activeCount = 0
+
+    private init() {
+        videoPlayer.actionAtItemEnd = .none
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(resumePlayback),
+                       name: UIApplication.willEnterForegroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(resumePlayback),
+                       name: UIApplication.didBecomeActiveNotification, object: nil)
+        nc.addObserver(self, selector: #selector(resumePlayback),
+                       name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        nc.addObserver(self, selector: #selector(audioInterrupted(_:)),
+                       name: AVAudioSession.interruptionNotification, object: nil)
+        nc.addObserver(self, selector: #selector(appearanceChanged),
+                       name: .wbAppearanceChanged, object: nil)
+    }
+
+    @objc private func audioInterrupted(_ note: Notification) {
+        guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
+        resumePlayback()
+    }
+
+    @objc private func appearanceChanged() {
+        reloadIfNeeded()
+    }
+
+    func setActive(_ active: Bool) {
+        activeCount = max(0, activeCount + (active ? 1 : -1))
+        if active { reloadIfNeeded() }
+        refreshPlayback()
+        WBAerialPlayer.shared.refreshPlayback()
+    }
+
+    private func signature() -> String {
+        [WBAppearance.bgKind, WBAppearance.bgPath, "\(WBAppearance.bgVersion)",
+         "\(WBAppearance.bgMuted)", "\(WBAppearance.bgClipStart)",
+         "\(WBAppearance.bgClipEnd)", WBAppearance.bgAudioPath].joined(separator: "|")
+    }
+
+    /// 背景设置变了才重载，页面来回切不重载、接着播
+    func reloadIfNeeded() {
+        let sig = signature()
+        guard sig != loadedSignature else { refreshPlayback(); return }
+        loadedSignature = sig
+        loadGeneration += 1
+        let generation = loadGeneration
+        // 单独声音（全局一份）
+        if loadedAudioPath != WBAppearance.bgAudioPath {
+            loadedAudioPath = WBAppearance.bgAudioPath
+            audioPlayer?.stop()
+            audioPlayer = nil
+            if WBAppearance.hasSeparateAudio {
+                audioPlayer = try? AVAudioPlayer(
+                    contentsOf: URL(fileURLWithPath: WBAppearance.bgAudioPath))
+                audioPlayer?.numberOfLoops = -1
+            }
+        }
+        // 视频画面（本地/在线/相册原文件；航拍走 WBAerialPlayer 那一份）
+        stopVideoItem()
+        if WBAppearance.bgKind == "video", WBAppearance.hasBackground {
+            if let asset = WBAppearance.albumAsset(path: WBAppearance.bgPath) {
+                let opt = PHVideoRequestOptions()
+                opt.version = .original
+                opt.deliveryMode = .highQualityFormat
+                opt.isNetworkAccessAllowed = true
+                PHImageManager.default().requestAVAsset(forVideo: asset, options: opt) {
+                    [weak self] avAsset, _, _ in
+                    DispatchQueue.main.async {
+                        guard let self = self, self.loadGeneration == generation,
+                              let avAsset = avAsset else { return }
+                        self.setupVideoItem(asset: avAsset)
+                    }
+                }
+            } else {
+                setupVideoItem(asset: AVAsset(
+                    url: URL(fileURLWithPath: WBAppearance.bgPath)))
+            }
+        }
+        refreshPlayback()
+    }
+
+    private func setupVideoItem(asset: AVAsset) {
+        stopVideoItem()
+        let item = AVPlayerItem(asset: asset)
+        videoPlayer.replaceCurrentItem(with: item)
+        if let track = asset.tracks(withMediaType: .video).first {
+            let size = track.naturalSize.applying(track.preferredTransform)
+            videoNaturalSize = CGSize(width: abs(size.width), height: abs(size.height))
+        } else {
+            videoNaturalSize = .zero
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) {
+            [weak self] _ in self?.seekToClipStart()
+        }
+        timeObserver = videoPlayer.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
+            queue: .main) { [weak self] t in
+            let end = WBAppearance.bgClipEnd
+            if end > WBAppearance.bgClipStart, t.seconds >= end {
+                self?.seekToClipStart()
+            }
+        }
+        NotificationCenter.default.post(name: .wbAerialChanged, object: nil)
+        seekToClipStart()
+    }
+
+    private func stopVideoItem() {
+        if let t = timeObserver { videoPlayer.removeTimeObserver(t) }
+        timeObserver = nil
+        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        endObserver = nil
+        videoPlayer.pause()
+        videoPlayer.replaceCurrentItem(with: nil)
+        videoNaturalSize = .zero
+    }
+
+    private func seekToClipStart() {
+        let start = max(0, WBAppearance.bgClipStart)
+        videoPlayer.seek(to: CMTime(seconds: start, preferredTimescale: 600),
+                         toleranceBefore: .zero, toleranceAfter: .zero) {
+            [weak self] _ in self?.refreshPlayback()
+        }
+    }
+
+    /// 只播当前：有页面在看才播，没人看全停（视频、航拍、单独声音都停）
+    @objc func resumePlayback() {
+        refreshPlayback()
+        WBAerialPlayer.shared.refreshPlayback()
+    }
+
+    func refreshPlayback() {
+        let shouldPlay = activeCount > 0
+        videoPlayer.isMuted = WBAppearance.bgMuted || WBAppearance.hasSeparateAudio
+        if shouldPlay, !WBAppearance.bgMuted,
+           WBAppearance.hasBackground || WBAppearance.hasSeparateAudio {
+            try? AVAudioSession.sharedInstance().setCategory(
+                .playback, mode: .default, options: [.mixWithOthers])
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
+        if shouldPlay, WBAppearance.bgKind == "video",
+           videoPlayer.currentItem != nil {
+            if videoPlayer.rate == 0 { videoPlayer.play() }
+        } else {
+            videoPlayer.pause()
+        }
+        if shouldPlay, WBAppearance.hasSeparateAudio, !WBAppearance.bgMuted {
+            if audioPlayer?.isPlaying == false { audioPlayer?.play() }
+        } else {
+            audioPlayer?.pause()
+        }
+    }
+}
+
+/// 聊天背景层：只挂画面，不自己播。图片铺满；视频/航拍挂全局共用播放器的
+/// 一层画面；纯色铺底色。不挡消息（不吃点击）。
 final class WBChatBackgroundView: UIView {
     private let imageView = UIImageView()
     private let dimView = UIView()
-    private var player: AVPlayer?
     private var playerLayer: AVPlayerLayer?
-    private var endObserver: NSObjectProtocol?
-    private var timeObserver: Any?
-    private var audioPlayer: AVAudioPlayer?
-    private var videoNaturalSize: CGSize = .zero
     private var reloadGeneration = 0
     /// 航拍状态小字（仅 WiFi 没连 / 没网时显示，播起来就藏）
     private let aerialStatusLabel = UILabel()
     private var usingAerialPlayer = false
-    /// 外观设置页的预览用：只看画面不出声，免得和聊天页背景声音叠一起
-    private let forceMuted: Bool
-
+    private var isActivePage = false
+    /// 外观设置页预览也用同一份全局背景，声音只出一份，不叠加
     init(frame: CGRect = .zero, forceMuted: Bool = false) {
-        self.forceMuted = forceMuted
         super.init(frame: frame)
         isUserInteractionEnabled = false
         backgroundColor = WBColor.chatBackground
@@ -673,47 +839,23 @@ final class WBChatBackgroundView: UIView {
         NotificationCenter.default.addObserver(
             self, selector: #selector(aerialChanged),
             name: .wbAerialChanged, object: nil)
-        // 锁屏 / 切后台时 iOS 会暂停 AVPlayer 和单独声音，解锁回前台没人喊它继续播就一直停着。
-        // 监听回前台、变活跃、音频中断结束、解锁后数据可用，回来就自动续播。
-        let nc = NotificationCenter.default
-        nc.addObserver(self, selector: #selector(resumePlayback),
-                       name: UIApplication.willEnterForegroundNotification, object: nil)
-        nc.addObserver(self, selector: #selector(resumePlayback),
-                       name: UIApplication.didBecomeActiveNotification, object: nil)
-        nc.addObserver(self, selector: #selector(resumePlayback),
-                       name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
-        nc.addObserver(self, selector: #selector(audioInterrupted(_:)),
-                       name: AVAudioSession.interruptionNotification, object: nil)
         reload()
     }
-
-    @objc private func audioInterrupted(_ note: Notification) {
-        guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-              AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
-        resumePlayback()
-    }
-
-    /// 解锁 / 回前台后自动续播背景视频和单独声音（只续当前正在用的，不重载、不从头播）
-    @objc private func resumePlayback() {
-        guard window != nil, !isHidden else { return }
-        if !forceMuted, !WBAppearance.bgMuted,
-           WBAppearance.hasBackground || WBAppearance.hasSeparateAudio {
-            try? AVAudioSession.sharedInstance().setCategory(
-                .playback, mode: .default, options: [.mixWithOthers])
-            try? AVAudioSession.sharedInstance().setActive(true)
-        }
-        if usingAerialPlayer {
-            WBAerialPlayer.shared.refreshPlayback()
-        }
-        if let player = player, player.rate == 0 {
-            player.play()
-        }
-        if let audioPlayer = audioPlayer, !audioPlayer.isPlaying,
-           !forceMuted, WBAppearance.hasSeparateAudio, !WBAppearance.bgMuted {
-            audioPlayer.play()
-        }
-    }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// 当前页出现/离开时由页面调用：只播当前页，离开就停，回来接着播
+    func setActive(_ active: Bool) {
+        guard active != isActivePage else { return }
+        isActivePage = active
+        if usingAerialPlayer {
+            if active {
+                WBAerialPlayer.shared.registerLayer()
+            } else {
+                WBAerialPlayer.shared.unregisterLayer()
+            }
+        }
+        WBSharedBackground.shared.setActive(active)
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -721,12 +863,14 @@ final class WBChatBackgroundView: UIView {
         dimView.frame = bounds
         aerialStatusLabel.frame = CGRect(x: 24, y: bounds.height / 2 - 30,
                                          width: max(0, bounds.width - 48), height: 60)
-        if WBAppearance.bgContentMode == "original", videoNaturalSize.width > 0 {
-            // 原始大小：视频按原尺寸居中，不放大不缩小，超出屏幕的部分裁掉
+        let natural = usingAerialPlayer
+            ? CGSize(width: 1920, height: 1080)
+            : WBSharedBackground.shared.videoNaturalSize
+        if WBAppearance.bgContentMode == "original", natural.width > 0 {
             playerLayer?.frame = CGRect(
-                x: (bounds.width - videoNaturalSize.width) / 2,
-                y: (bounds.height - videoNaturalSize.height) / 2,
-                width: videoNaturalSize.width, height: videoNaturalSize.height)
+                x: (bounds.width - natural.width) / 2,
+                y: (bounds.height - natural.height) / 2,
+                width: natural.width, height: natural.height)
         } else {
             playerLayer?.frame = bounds
         }
@@ -734,6 +878,7 @@ final class WBChatBackgroundView: UIView {
 
     @objc private func aerialChanged() {
         updateAerialStatus()
+        setNeedsLayout()
         if WBAppearance.bgKind == "aerial" {
             WBAerialPlayer.shared.refreshPlayback()
         }
@@ -751,8 +896,8 @@ final class WBChatBackgroundView: UIView {
     }
 
     func reload() {
-        stopVideo()
-        startSeparateAudioIfNeeded()
+        detachPlayerLayer()
+        WBSharedBackground.shared.reloadIfNeeded()
         dimView.backgroundColor = UIColor.black.withAlphaComponent(
             WBAppearance.hasBackground ? WBAppearance.bgDim : 0)
         reloadGeneration += 1
@@ -775,26 +920,10 @@ final class WBChatBackgroundView: UIView {
         backgroundColor = .black
         if WBAppearance.bgKind == "aerial" {
             imageView.image = nil
-            setupAerial()
+            attachPlayerLayer(player: WBAerialPlayer.shared.player, aerial: true)
         } else if WBAppearance.bgKind == "video" {
             imageView.image = nil
-            if let asset = WBAppearance.albumAsset(path: WBAppearance.bgPath) {
-                // 相册直调原文件，不压缩、不复制进 App
-                let opt = PHVideoRequestOptions()
-                opt.version = .original
-                opt.deliveryMode = .highQualityFormat
-                opt.isNetworkAccessAllowed = true
-                PHImageManager.default().requestAVAsset(forVideo: asset, options: opt) {
-                    [weak self] avAsset, _, _ in
-                    DispatchQueue.main.async {
-                        guard let self = self, self.reloadGeneration == generation,
-                              let avAsset = avAsset else { return }
-                        self.setupVideo(asset: avAsset)
-                    }
-                }
-            } else {
-                setupVideo(asset: AVAsset(url: URL(fileURLWithPath: WBAppearance.bgPath)))
-            }
+            attachPlayerLayer(player: WBSharedBackground.shared.videoPlayer, aerial: false)
         } else {
             switch WBAppearance.bgContentMode {
             case "fit": imageView.contentMode = .scaleAspectFit
@@ -826,11 +955,9 @@ final class WBChatBackgroundView: UIView {
         updateAerialStatus()
     }
 
-    /// 航拍：共用播放器的一层画面，预览和聊天页同一段、只拉一份流。
-    /// 航拍没声音，单独声音照常播（自由组合不变）。
-    private func setupAerial() {
-        WBAerial.startMonitorIfNeeded()
-        let layer = AVPlayerLayer(player: WBAerialPlayer.shared.player)
+    private func attachPlayerLayer(player: AVPlayer, aerial: Bool) {
+        if aerial { WBAerial.startMonitorIfNeeded() }
+        let layer = AVPlayerLayer(player: player)
         switch WBAppearance.bgContentMode {
         case "fit": layer.videoGravity = .resizeAspect
         case "original": layer.videoGravity = .resize
@@ -839,55 +966,26 @@ final class WBChatBackgroundView: UIView {
         layer.frame = bounds
         self.layer.insertSublayer(layer, at: 0)
         playerLayer = layer
-        usingAerialPlayer = true
-        videoNaturalSize = CGSize(width: 1920, height: 1080)
-        WBAerialPlayer.shared.registerLayer()
+        usingAerialPlayer = aerial
+        if aerial, isActivePage {
+            WBAerialPlayer.shared.registerLayer()
+        }
+        if aerial {
+            WBAerialPlayer.shared.loadCurrent()
+            WBAerialPlayer.shared.refreshPlayback()
+        }
         setNeedsLayout()
         bringSubviewToFront(dimView)
         updateAerialStatus()
     }
 
-    private func setupVideo(asset: AVAsset) {
-        stopVideo()
-        let item = AVPlayerItem(asset: asset)
-        let p = AVPlayer(playerItem: item)
-        p.isMuted = forceMuted || WBAppearance.bgMuted || WBAppearance.hasSeparateAudio
-        if !forceMuted && !WBAppearance.bgMuted {
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try? AVAudioSession.sharedInstance().setActive(true)
+    private func detachPlayerLayer() {
+        if usingAerialPlayer, isActivePage {
+            WBAerialPlayer.shared.unregisterLayer()
         }
-        p.actionAtItemEnd = .none
-        if let track = asset.tracks(withMediaType: .video).first {
-            let size = track.naturalSize.applying(track.preferredTransform)
-            videoNaturalSize = CGSize(width: abs(size.width), height: abs(size.height))
-        } else {
-            videoNaturalSize = .zero
-        }
-        let layer = AVPlayerLayer(player: p)
-        switch WBAppearance.bgContentMode {
-        case "fit": layer.videoGravity = .resizeAspect
-        case "original": layer.videoGravity = .resize
-        default: layer.videoGravity = .resizeAspectFill
-        }
-        layer.frame = bounds
-        self.layer.insertSublayer(layer, at: 0)
-        player = p
-        playerLayer = layer
-        endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            self?.seekToClipStart()
-        }
-        timeObserver = p.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
-            queue: .main) { [weak self] t in
-            let end = WBAppearance.bgClipEnd
-            if end > WBAppearance.bgClipStart, t.seconds >= end {
-                self?.seekToClipStart()
-            }
-        }
-        setNeedsLayout()
-        bringSubviewToFront(dimView)
-        seekToClipStart()
+        usingAerialPlayer = false
+        playerLayer?.removeFromSuperlayer()
+        playerLayer = nil
     }
 
     /// 外观页拖变暗滑杆时只改这一层，不重载视频
@@ -896,44 +994,11 @@ final class WBChatBackgroundView: UIView {
             WBAppearance.hasBackground ? value : 0)
     }
 
-    private func seekToClipStart() {
-        guard let player = player else { return }
-        let start = max(0, WBAppearance.bgClipStart)
-        player.seek(to: CMTime(seconds: start, preferredTimescale: 600),
-                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-            self?.player?.play()
-        }
-    }
-
-    private func startSeparateAudioIfNeeded() {
-        audioPlayer?.stop()
-        audioPlayer = nil
-        guard !forceMuted, WBAppearance.hasSeparateAudio, !WBAppearance.bgMuted else { return }
-        try? AVAudioSession.sharedInstance().setCategory(
-            .playback, mode: .default, options: [.mixWithOthers])
-        try? AVAudioSession.sharedInstance().setActive(true)
-        audioPlayer = try? AVAudioPlayer(
-            contentsOf: URL(fileURLWithPath: WBAppearance.bgAudioPath))
-        audioPlayer?.numberOfLoops = -1
-        audioPlayer?.play()
-    }
-
-    private func stopVideo() {
-        if usingAerialPlayer {
-            WBAerialPlayer.shared.unregisterLayer()
-            usingAerialPlayer = false
-        }
-        if let t = timeObserver { player?.removeTimeObserver(t) }
-        timeObserver = nil
-        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
-        endObserver = nil
-        player?.pause()
-        playerLayer?.removeFromSuperlayer()
-        playerLayer = nil
-        player = nil
-    }
     deinit {
         NotificationCenter.default.removeObserver(self)
-        stopVideo()
+        if isActivePage {
+            WBSharedBackground.shared.setActive(false)
+        }
+        detachPlayerLayer()
     }
 }

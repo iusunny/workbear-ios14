@@ -179,6 +179,8 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        // 背景全局一份共用，只播当前页：进私聊群聊那份就停，不叠加
+        bgView.setActive(true)
         // 离线消息补齐：拿上次看到的最后一条之后的
         if didInitialLoad && !lastSeenId.isEmpty {
             APIClient.shared.fetchMessages(channel: channel, since: lastSeenId) { [weak self] result in
@@ -198,6 +200,11 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                 }
             }
         }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        bgView.setActive(false)
     }
 
     override func viewWillTransition(to size: CGSize,
