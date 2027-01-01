@@ -312,11 +312,13 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         plusButton.translatesAutoresizingMaskIntoConstraints = false
         inputContainer.addSubview(plusButton)
 
+        // 单独窗口就两个人，不用 @ 人，不显示 @ 按钮（群聊才有）
         let atButton = UIButton(type: .system)
         atButton.setTitle("@", for: .normal)
         atButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: 18)
         atButton.tintColor = UIColor.darkGray
         atButton.addTarget(self, action: #selector(atTapped), for: .touchUpInside)
+        atButton.isHidden = isDM
         atButton.translatesAutoresizingMaskIntoConstraints = false
         inputContainer.addSubview(atButton)
 
@@ -372,9 +374,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             plusButton.widthAnchor.constraint(equalToConstant: 36),
             plusButton.heightAnchor.constraint(equalToConstant: 36),
 
-            atButton.leadingAnchor.constraint(equalTo: plusButton.trailingAnchor, constant: 2),
+            atButton.leadingAnchor.constraint(equalTo: plusButton.trailingAnchor, constant: isDM ? 0 : 2),
             atButton.bottomAnchor.constraint(equalTo: inputContainer.bottomAnchor, constant: -8),
-            atButton.widthAnchor.constraint(equalToConstant: 32),
+            atButton.widthAnchor.constraint(equalToConstant: isDM ? 0 : 32),
             atButton.heightAnchor.constraint(equalToConstant: 36),
 
             micButton.leadingAnchor.constraint(equalTo: atButton.trailingAnchor, constant: 2),
@@ -585,10 +587,10 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
 
     func textViewDidChange(_ textView: UITextView) {
         placeholderLabel.isHidden = !(textView.text ?? "").isEmpty
-        // 最后一段以 @ 开头就弹选人条
+        // 群聊最后一段以 @ 开头就弹选人条；单独窗口不 @ 人，手动打 @ 也不弹
         let text = textView.text ?? ""
         let lastToken = text.components(separatedBy: CharacterSet.whitespacesAndNewlines).last ?? ""
-        setMentionBarVisible(lastToken.hasPrefix("@"))
+        setMentionBarVisible(!isDM && lastToken.hasPrefix("@"))
     }
 
     // MARK: - 收消息
