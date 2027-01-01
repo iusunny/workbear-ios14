@@ -852,11 +852,14 @@ final class WBAppearanceSettingsViewController: UIViewController,
         toLabel.text = "到"
         toLabel.textAlignment = .center
         toLabel.widthAnchor.constraint(equalToConstant: 24).isActive = true
-        clipStartField.widthAnchor.constraint(equalTo: clipEndField.widthAnchor).isActive = true
         let clipRow = UIStackView(arrangedSubviews: [clipStartField, toLabel, clipEndField])
         clipRow.axis = .horizontal
         clipRow.spacing = 8
         stack.addArrangedSubview(clipRow)
+        // 等宽约束必须等两个输入框进了界面层级再激活，
+        // 没进层级就激活跨控件约束，iOS 直接抛异常闪退
+        // （2027-01-01 老板点三点闪退就是这行）。
+        clipStartField.widthAnchor.constraint(equalTo: clipEndField.widthAnchor).isActive = true
         stack.addArrangedSubview(buttonRow([
             makeButton("只循环这一段", action: #selector(applyClip)),
             makeButton("整段循环", action: #selector(clearClip))
@@ -869,7 +872,9 @@ final class WBAppearanceSettingsViewController: UIViewController,
     }
 
     @objc private func modeChanged() {
-        WBAppearance.bgContentMode = ["fill", "fit", "original"][modeControl.selectedSegmentIndex]
+        let modes = ["fill", "fit", "original"]
+        guard modes.indices.contains(modeControl.selectedSegmentIndex) else { return }
+        WBAppearance.bgContentMode = modes[modeControl.selectedSegmentIndex]
     }
 
     @objc private func pickImage() { pickBackground(kind: "image") }
@@ -940,8 +945,6 @@ final class WBAppearanceSettingsViewController: UIViewController,
         title.text = "背景声音"
         title.font = UIFont.systemFont(ofSize: 15)
         soundSwitch.isOn = !WBAppearance.bgMuted
-        modeControl.selectedSegmentIndex = ["fill", "fit", "original"]
-            .firstIndex(of: WBAppearance.bgContentMode) ?? 0
         soundSwitch.onTintColor = WBColor.accent
         soundSwitch.addTarget(self, action: #selector(soundToggled), for: .valueChanged)
         let spacer = UIView()
@@ -1041,6 +1044,7 @@ final class WBAppearanceSettingsViewController: UIViewController,
     }
 
     @objc private func fontTapped(_ sender: UIButton) {
+        guard WBAppearance.fontChoices.indices.contains(sender.tag) else { return }
         WBAppearance.fontName = WBAppearance.fontChoices[sender.tag].name
     }
 
