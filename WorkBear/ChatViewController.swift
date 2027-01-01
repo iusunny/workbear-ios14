@@ -654,7 +654,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             switch res.mediaKind {
             case "image": body = "[图片]"
             case "video": body = "[视频]"
-            case "link": body = "[视频链接]"
+            case "link": body = res.isVideoPageLink ? "[视频链接]" : "[链接] " + res.name
             case "voice": body = "[语音]"
             default: body = "[文件] " + res.name
             }
@@ -697,6 +697,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         cell.onTapVoice = { [weak self] in
             self?.playVoice(message: msg)
         }
+        cell.onTapLink = { url in
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
         return cell
     }
 
@@ -725,6 +728,11 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             return
         }
         switch res.mediaKind {
+        case "link" where !res.isVideoPageLink:
+            // 普通网页链接（麻将游戏等）：直接打开网页，不抓直链、不套播放器
+            if let url = URL(string: res.url) {
+                UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            }
         case "link":
             // 网上视频页（xhamster 等）：直链会过期，点卡时现抓一条新的
             // 在 App 里播；抓不到才打开原站看

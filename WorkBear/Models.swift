@@ -143,6 +143,15 @@ struct WBResource: Decodable {
         }
     }
 
+    /// 是不是网上视频页（xhamster 等）：点开要现抓直链播。
+    /// 普通网页链接（麻将游戏等）不是，点开直接去网页，别套视频走法。
+    var isVideoPageLink: Bool {
+        guard let u = URL(string: url), let host = u.host?.lowercased() else { return false }
+        let ext = (u.path as NSString).pathExtension.lowercased()
+        if ["mp4", "mov", "m4v", "webm", "mkv", "avi", "m3u8"].contains(ext) { return false }
+        return Message.isVideoPageLink(host: host, path: u.path)
+    }
+
     /// 归一化类型：优先 kind，其次 mime，最后看扩展名
     var mediaKind: String {
         // 员工把 xhamster 等网页链接登记成 kind=video 时，url 是网页不是文件，
@@ -158,7 +167,7 @@ struct WBResource: Decodable {
         let k = kind.lowercased()
         if k == "image" || k == "photo" || k == "picture" { return "image" }
         if k == "video" { return "video" }
-        if k == "link" { return "link" }   // 网上视频页链接（xhamster 等），封面+点开去原站
+        if k == "link" { return "link" }   // 网页链接：视频页现抓直链，普通网页直接打开
         if k == "voice" || k == "audio" { return "voice" }
         if k == "file" { return "file" }
         if let m = mime?.lowercased() {
@@ -227,7 +236,7 @@ struct Message: Decodable {
     /// 员工那边看到的还是原文）。剩下的真话照常显示。
     var displayText: String {
         guard let res = resource else { return text }
-        let markers = ["【视频】", "【图片】", "【大图】", "【文件】", "【语音】"]
+        let markers = ["【视频】", "【图片】", "【大图】", "【文件】", "【语音】", "【链接】"]
         var kept: [String] = []
         for rawLine in text.components(separatedBy: "\n") {
             var line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -430,7 +439,7 @@ extension Message {
             }
             for (mark, kind) in [("【大图】", "image"), ("【图片】", "image"),
                                  ("【视频】", "video"), ("【语音】", "voice"),
-                                 ("【文件】", "file")] {
+                                 ("【文件】", "file"), ("【链接】", "link")] {
                 if labelKind != nil { break }
                 if let r = before.range(of: mark, options: .backwards) {
                     let tail = String(before[r.upperBound...])
@@ -476,8 +485,9 @@ extension Message {
             res.url = finalURL
             res.employee = displayName
             res.expired = expired
-            if kind == "link" {
-                // 名字从链接尾巴取：japanese-bear-1-xhd77EL -> japanese bear 1
+            if kind == "link" && labelName == nil {
+                // 没给名字时从链接尾巴取：japanese-bear-1-xhd77EL -> japanese bear 1
+                // 【链接】乌江刀子麻将 这种给了名字的，名字照用，别被网址冲掉
                 var slug = (path as NSString).lastPathComponent
                 if let dot = slug.lastIndex(of: ".") { slug = String(slug[..<dot]) }
                 var parts = slug.split(separator: "-").map(String.init)
@@ -499,6 +509,7 @@ extension Message {
                 cleaned = cleaned.replacingOccurrences(of: "【视频】" + ln, with: "")
                 cleaned = cleaned.replacingOccurrences(of: "【语音】" + ln, with: "")
                 cleaned = cleaned.replacingOccurrences(of: "【文件】" + ln, with: "")
+                cleaned = cleaned.replacingOccurrences(of: "【链接】" + ln, with: "")
             }
         }
         // 网上视频链接 + 封面图同一条消息：合成一张卡，封面当卡面，
@@ -530,6 +541,7 @@ extension Message {
             .replacingOccurrences(of: "【大图】", with: "")
             .replacingOccurrences(of: "【图片】", with: "")
             .replacingOccurrences(of: "【视频】", with: "")
+            .replacingOccurrences(of: "【链接】", with: "")
             .replacingOccurrences(of: "[大图]", with: "")
             .replacingOccurrences(of: "封面图：", with: "")
             .replacingOccurrences(of: "封面图:", with: "")

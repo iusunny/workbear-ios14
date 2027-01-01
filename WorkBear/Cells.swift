@@ -8,6 +8,7 @@ final class MessageCell: UITableViewCell {
     var onTapResource: (() -> Void)?
     var onDownload: (() -> Void)?
     var onTapVoice: (() -> Void)?
+    var onTapLink: ((URL) -> Void)?
 
     private let avatarView = UIImageView()
     private let nameLabel = UILabel()
@@ -29,6 +30,7 @@ final class MessageCell: UITableViewCell {
 
     private var message: Message?
     private var quoteText: String?
+    private var bodyLinks: [(range: NSRange, url: URL)] = []
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -62,6 +64,10 @@ final class MessageCell: UITableViewCell {
 
         textLabel2.font = UIFont.systemFont(ofSize: 16)
         textLabel2.numberOfLines = 0
+        // 正文里的网址能点：蓝色下划线 + 点选命中判断（见 textTapped）
+        textLabel2.isUserInteractionEnabled = true
+        textLabel2.addGestureRecognizer(
+            UITapGestureRecognizer(target: self, action: #selector(textTapped(_:))))
         bubbleView.addSubview(textLabel2)
 
         resourceContainer.layer.cornerRadius = 8
@@ -143,6 +149,9 @@ final class MessageCell: UITableViewCell {
         onTapResource = nil
         onDownload = nil
         onTapVoice = nil
+        onTapLink = nil
+        bodyLinks = []
+        textLabel2.attributedText = nil
         mediaImageView.image = nil
         avatarView.image = nil
         coverFallbackLabel.isHidden = true
@@ -156,6 +165,70 @@ final class MessageCell: UITableViewCell {
             onTapVoice?()
         } else {
             onTapResource?()
+        }
+    }
+
+    /// 正文排版：网址标蓝加下划线，并记下每段网址的位置供点选
+    private func setBodyText(_ body: String?, color: UIColor = .black) {
+        bodyLinks = []
+        guard let body = body, !body.isEmpty else {
+            textLabel2.attributedText = nil
+            return
+        }
+        let attr = NSMutableAttributedString(
+            string: body,
+            attributes: [.font: UIFont.systemFont(ofSize: 16),
+                         .foregroundColor: color])
+        // http(s):// 开头和 www. 开头的都算网址，www. 的补 https:// 再打开
+        let pattern = "(?:https?://|www\\.)[^\\s<>\"'，。；：、）】]+"
+        if let regex = try? NSRegularExpression(pattern: pattern) {
+            let ns = body as NSString
+            for m in regex.matches(in: body, range: NSRange(location: 0, length: ns.length)) {
+                var range = m.range
+                var urlStr = ns.substring(with: range)
+                while let last = urlStr.last, ".,;:!?)]".contains(last) {
+                    urlStr.removeLast()
+                    range.length -= 1
+                }
+                let openStr = urlStr.lowercased().hasPrefix("www.")
+                    ? "https://" + urlStr : urlStr
+                guard range.length > 0, let url = URL(string: openStr),
+                      url.host != nil else { continue }
+                attr.addAttributes(
+                    [.foregroundColor: UIColor.systemBlue,
+                     .underlineStyle: NSUnderlineStyle.single.rawValue],
+                    range: range)
+                bodyLinks.append((range: range, url: url))
+            }
+        }
+        textLabel2.attributedText = attr
+    }
+
+    @objc private func textTapped(_ gesture: UITapGestureRecognizer) {
+        guard !bodyLinks.isEmpty, let attr = textLabel2.attributedText else { return }
+        // 用和 UILabel 一样的排版算点中了第几个字，再看落不落在网址段里
+        let storage = NSTextStorage(attributedString: attr)
+        let manager = NSLayoutManager()
+        storage.addLayoutManager(manager)
+        let container = NSTextContainer(size: textLabel2.bounds.size)
+        container.lineFragmentPadding = 0
+        container.maximumNumberOfLines = textLabel2.numberOfLines
+        container.lineBreakMode = textLabel2.lineBreakMode
+        manager.addTextContainer(container)
+        let point = gesture.location(in: textLabel2)
+        let glyph = manager.glyphIndex(for: point, in: container)
+        let charIndex = manager.characterIndexForGlyph(at: glyph)
+        // 点在行尾空白处 glyphIndex 会贴到最近的字，校验点确实在该字形框内
+        let glyphRect = manager.boundingRect(
+            forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+        guard glyphRect.insetBy(dx: -2, dy: -4).contains(point) else { return }
+        for link in bodyLinks where NSLocationInRange(charIndex, link.range) {
+            if let onTapLink = onTapLink {
+                onTapLink(link.url)
+            } else {
+                UIApplication.shared.open(link.url, options: [:], completionHandler: nil)
+            }
+            return
         }
     }
 
@@ -183,14 +256,13 @@ final class MessageCell: UITableViewCell {
         bubbleView.backgroundColor = message.isMine ? WBColor.bubbleMine : WBColor.bubbleOther
 
         if message.recalled {
-            textLabel2.text = "这条消息撤回了"
-            textLabel2.textColor = UIColor.gray
+            setBodyText("这条消息撤回了", color: .gray)
             quoteLabel.isHidden = true
             resourceContainer.isHidden = true
             setNeedsLayout()
             return
         }
-        textLabel2.textColor = UIColor.black
+        textLabel2.textColor = UIColor.black  // 正文颜色在 setBodyText 里定
 
         if let q = quoteText, !q.isEmpty {
             quoteLabel.isHidden = false
@@ -202,7 +274,7 @@ final class MessageCell: UITableViewCell {
         let res = message.resource
         let body = message.displayText
         let showText = !body.isEmpty && body != (res?.name ?? "")
-        textLabel2.text = showText ? body : nil
+        setBodyText(showText ? body : nil)
         textLabel2.isHidden = !showText
 
         if let res = res, !res.url.isEmpty {
@@ -235,6 +307,20 @@ final class MessageCell: UITableViewCell {
                         self.showCoverFallback(res: res, failed: !ok)
                     }
                 }
+            case "link" where !res.isVideoPageLink:
+                // 普通网页链接（麻将游戏等）：链接卡，点开去网页，不是视频
+                mediaImageView.isHidden = true
+                playIconView.isHidden = true
+                fileIconView.isHidden = false
+                fileIconView.image = UIImage(systemName: "link.circle.fill")
+                fileTitleLabel.isHidden = false
+                fileSubLabel.isHidden = false
+                voiceLabel.isHidden = true
+                let host = URL(string: res.url)?.host ?? ""
+                fileTitleLabel.text = res.name.isEmpty ? host : res.name
+                fileSubLabel.text = host.isEmpty ? "点这里打开网页"
+                    : host + " · 点这里打开网页"
+                resourceContainer.backgroundColor = UIColor.black.withAlphaComponent(0.05)
             case "video", "link":
                 mediaImageView.isHidden = false
                 playIconView.isHidden = false
@@ -275,6 +361,7 @@ final class MessageCell: UITableViewCell {
                 mediaImageView.isHidden = true
                 playIconView.isHidden = true
                 fileIconView.isHidden = false
+                fileIconView.image = UIImage(systemName: "doc.fill")
                 fileTitleLabel.isHidden = false
                 fileSubLabel.isHidden = false
                 voiceLabel.isHidden = true
@@ -364,6 +451,9 @@ final class MessageCell: UITableViewCell {
 
         if let res = res, !res.url.isEmpty {
             switch res.mediaKind {
+            case "link" where !res.isVideoPageLink:
+                m.resourceW = min(240, contentMaxW)
+                m.resourceH = 52
             case "image", "video", "link":
                 m.resourceW = min(220, contentMaxW)
                 m.resourceH = 165
@@ -438,8 +528,11 @@ final class MessageCell: UITableViewCell {
             playIconView.frame = CGRect(x: (m.resourceW - 52) / 2, y: (m.resourceH - 52) / 2,
                                         width: 52, height: 52)
             fileIconView.frame = CGRect(x: 10, y: 10, width: 32, height: 32)
-            fileTitleLabel.frame = CGRect(x: 50, y: 7, width: m.resourceW - 92, height: 20)
-            fileSubLabel.frame = CGRect(x: 50, y: 28, width: m.resourceW - 92, height: 16)
+            // 链接卡没有下载按钮，标题可以宽一点
+            let titleW = (message.resource?.mediaKind == "link")
+                ? m.resourceW - 60 : m.resourceW - 92
+            fileTitleLabel.frame = CGRect(x: 50, y: 7, width: titleW, height: 20)
+            fileSubLabel.frame = CGRect(x: 50, y: 28, width: titleW, height: 16)
             voiceLabel.frame = CGRect(x: 12, y: 0, width: m.resourceW - 54, height: m.resourceH)
             expiredLabel.frame = resourceContainer.bounds
             coverFallbackLabel.frame = CGRect(x: 12, y: 10,
