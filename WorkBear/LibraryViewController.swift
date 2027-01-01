@@ -1,4 +1,5 @@
 import UIKit
+import AVFoundation
 
 /// 资源库：电影网站式海报墙，一页 15 个（3 列 × 5 行），上一页/下一页，
 /// 搜索标题，筛选日期/片商/分类，封面上显示片子时长，铅笔编辑
@@ -293,7 +294,7 @@ final class LibraryViewController: UIViewController,
         let item = items[indexPath.item]
         cell.configure(item: item)
         cell.onEdit = { [weak self] in
-            let vc = LibraryEditViewController(item: item)
+            let vc = LibraryEditViewController(item: item, studios: self?.studios ?? [], categories: self?.categories ?? [])
             self?.navigationController?.pushViewController(vc, animated: true)
         }
         return cell
@@ -448,22 +449,37 @@ final class LibraryPosterCell: UICollectionViewCell {
     }
 }
 
-// MARK: - 铅笔编辑：封面自己换 / 标题 / 分类 / 片商 / 日期 / 时长
+// MARK: - 铅笔编辑：封面自己换（相册/选帧）/ 标题 / 分类 / 片商 / 日期 / 时长
+// 片商和分类可自定义：直接打字填新的就是新增；填过的在下拉和快捷签里选。
+// 键盘：点空白收、键盘上方有上一个/下一个/完成、回车跳下一框、页面能滚。
 
 final class LibraryEditViewController: UIViewController,
-    UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+    UIImagePickerControllerDelegate, UINavigationControllerDelegate,
+    UITextFieldDelegate {
 
     private var item: WBResource
+    private var studios: [String]
+    private var categories: [String]
+    private let scrollView = UIScrollView()
     private let coverView = UIImageView()
     private let titleField = UITextField()
     private let studioField = UITextField()
     private let categoryField = UITextField()
     private let durationField = UITextField()
     private let dateField = UITextField()
+    private let studioChips = UIScrollView()
+    private let categoryChips = UIScrollView()
     private var pickedCoverURL: String? = nil
+    private var activeField: UITextField? = nil
 
-    init(item: WBResource) {
+    private var allFields: [UITextField] {
+        [titleField, studioField, categoryField, durationField, dateField]
+    }
+
+    init(item: WBResource, studios: [String] = [], categories: [String] = []) {
         self.item = item
+        self.studios = studios
+        self.categories = categories
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -476,58 +492,95 @@ final class LibraryEditViewController: UIViewController,
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             title: "保存", style: .done, target: self, action: #selector(saveTapped))
 
+        // 整页可滚，键盘弹起不挡框；下拉/点空白收键盘
+        scrollView.keyboardDismissMode = .interactive
+        scrollView.alwaysBounceVertical = true
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scrollView)
+        let content = UIView()
+        content.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.addSubview(content)
+        let tap = UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard))
+        tap.cancelsTouchesInView = false
+        content.addGestureRecognizer(tap)
+
         coverView.backgroundColor = UIColor(red: 0.22, green: 0.22, blue: 0.24, alpha: 1)
         coverView.contentMode = .scaleAspectFill
         coverView.clipsToBounds = true
         coverView.layer.cornerRadius = 10
         coverView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(coverView)
+        content.addSubview(coverView)
         if let url = item.posterUrl, !url.isEmpty {
             ImageLoader.shared.loadImage(urlString: url) { [weak self] image in
                 self?.coverView.image = image
             }
+        } else if !item.url.isEmpty {
+            ImageLoader.shared.loadVideoThumbnail(urlString: item.url) { [weak self] image in
+                self?.coverView.image = image
+            }
         }
 
-        let coverButton = UIButton(type: .system)
-        coverButton.setTitle("从相册换封面", for: .normal)
-        coverButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: 16)
-        coverButton.backgroundColor = .white
-        coverButton.layer.cornerRadius = 10
-        coverButton.translatesAutoresizingMaskIntoConstraints = false
-        coverButton.addTarget(self, action: #selector(pickCover), for: .touchUpInside)
-        view.addSubview(coverButton)
+        // 封面两个入口：相册选图 / 从影片里选一帧
+        let albumButton = makeCoverButton("从相册换封面", action: #selector(pickCover))
+        let frameButton = makeCoverButton("从影片选一帧", action: #selector(pickFrame))
+        let coverRow = UIStackView(arrangedSubviews: [albumButton, frameButton])
+        coverRow.axis = .horizontal
+        coverRow.distribution = .fillEqually
+        coverRow.spacing = 10
+        coverRow.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(coverRow)
 
-        let fields: [(String, UITextField, String)] = [
-            ("标题", titleField, item.displayTitle),
-            ("片商", studioField, item.studio),
-            ("分类", categoryField, item.category),
-            ("时长（92:57 这样写）", durationField, item.durationText),
-            ("日期（2027-01-02 这样写）", dateField, item.libDateText)
-        ]
+        let infoLabel = UILabel()
+        var infoParts: [String] = []
+        if let emp = item.employee, !emp.isEmpty { infoParts.append(emp + " 发的") }
+        let sizeText = WBFormat.size(item.size)
+        if !sizeText.isEmpty { infoParts.append(sizeText) }
+        if !item.name.isEmpty { infoParts.append(item.name) }
+        infoLabel.text = infoParts.joined(separator: " · ")
+        infoLabel.font = UIFont.systemFont(ofSize: 12)
+        infoLabel.textColor = UIColor.gray
+        infoLabel.numberOfLines = 2
+        infoLabel.textAlignment = .center
+        infoLabel.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(infoLabel)
+
         let stack = UIStackView()
         stack.axis = .vertical
-        stack.spacing = 12
+        stack.spacing = 14
         stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
-        for (label, field, value) in fields {
-            let row = UIStackView()
-            row.axis = .vertical
-            row.spacing = 4
-            let lab = UILabel()
-            lab.text = label
-            lab.font = UIFont.systemFont(ofSize: 13)
-            lab.textColor = UIColor.gray
-            field.text = value
-            field.font = UIFont.systemFont(ofSize: 16)
-            field.backgroundColor = .white
-            field.layer.cornerRadius = 8
-            field.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 10, height: 1))
-            field.leftViewMode = .always
-            field.heightAnchor.constraint(equalToConstant: 42).isActive = true
-            row.addArrangedSubview(lab)
-            row.addArrangedSubview(field)
-            stack.addArrangedSubview(row)
+        content.addSubview(stack)
+
+        stack.addArrangedSubview(fieldRow(label: "标题", field: titleField,
+                                          value: item.displayTitle,
+                                          placeholder: "影片标题"))
+        stack.addArrangedSubview(fieldRow(
+            label: "片商（打字填新的就是新增，点 ▾ 选填过的）",
+            field: studioField, value: item.studio,
+            placeholder: "比如 SAMSON", dropdown: #selector(studioDropdown),
+            chips: studioChips))
+        stack.addArrangedSubview(fieldRow(
+            label: "分类（打字填新的就是新增，点 ▾ 选填过的）",
+            field: categoryField, value: item.category,
+            placeholder: "比如 互操 / 内射", dropdown: #selector(categoryDropdown),
+            chips: categoryChips))
+        stack.addArrangedSubview(fieldRow(label: "时长（92:57 这样写）",
+                                          field: durationField, value: item.durationText,
+                                          placeholder: "92:57"))
+        stack.addArrangedSubview(fieldRow(label: "日期（2027-01-02 这样写）",
+                                          field: dateField, value: item.libDateText,
+                                          placeholder: "2027-01-02"))
+        durationField.keyboardType = .numbersAndPunctuation
+        dateField.keyboardType = .numbersAndPunctuation
+        for f in [studioField, categoryField, durationField, dateField] {
+            f.autocorrectionType = .no
+            f.autocapitalizationType = .none
         }
+        for (i, f) in allFields.enumerated() {
+            f.delegate = self
+            f.returnKeyType = i == allFields.count - 1 ? .done : .next
+            f.inputAccessoryView = keyboardToolbar()
+        }
+        rebuildChips()
 
         let removeButton = UIButton(type: .system)
         removeButton.setTitle("移出资源库", for: .normal)
@@ -535,30 +588,255 @@ final class LibraryEditViewController: UIViewController,
         removeButton.titleLabel?.font = UIFont.systemFont(ofSize: 16)
         removeButton.translatesAutoresizingMaskIntoConstraints = false
         removeButton.addTarget(self, action: #selector(removeTapped), for: .touchUpInside)
-        view.addSubview(removeButton)
+        content.addSubview(removeButton)
 
         NSLayoutConstraint.activate([
-            coverView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
-            coverView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            content.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
+            content.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor),
+            content.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
+            content.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
+
+            coverView.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
+            coverView.centerXAnchor.constraint(equalTo: content.centerXAnchor),
             coverView.widthAnchor.constraint(equalToConstant: 150),
             coverView.heightAnchor.constraint(equalToConstant: 198),
 
-            coverButton.topAnchor.constraint(equalTo: coverView.bottomAnchor, constant: 12),
-            coverButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            coverButton.widthAnchor.constraint(equalToConstant: 180),
-            coverButton.heightAnchor.constraint(equalToConstant: 42),
+            coverRow.topAnchor.constraint(equalTo: coverView.bottomAnchor, constant: 12),
+            coverRow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            coverRow.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            coverRow.heightAnchor.constraint(equalToConstant: 44),
 
-            stack.topAnchor.constraint(equalTo: coverButton.bottomAnchor, constant: 18),
-            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            infoLabel.topAnchor.constraint(equalTo: coverRow.bottomAnchor, constant: 8),
+            infoLabel.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            infoLabel.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+
+            stack.topAnchor.constraint(equalTo: infoLabel.bottomAnchor, constant: 16),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
 
             removeButton.topAnchor.constraint(equalTo: stack.bottomAnchor, constant: 24),
-            removeButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            removeButton.heightAnchor.constraint(equalToConstant: 42)
+            removeButton.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            removeButton.heightAnchor.constraint(equalToConstant: 42),
+            removeButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -24)
         ])
+
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(keyboardWillShow(_:)),
+            name: UIResponder.keyboardWillShowNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(keyboardWillHide(_:)),
+            name: UIResponder.keyboardWillHideNotification, object: nil)
+
+        refreshOptions()
     }
 
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    private func makeCoverButton(_ title: String, action: Selector) -> UIButton {
+        let b = UIButton(type: .system)
+        b.setTitle(title, for: .normal)
+        b.titleLabel?.font = UIFont.boldSystemFont(ofSize: 15)
+        b.backgroundColor = .white
+        b.layer.cornerRadius = 10
+        b.addTarget(self, action: action, for: .touchUpInside)
+        return b
+    }
+
+    private func fieldRow(label: String, field: UITextField, value: String,
+                          placeholder: String, dropdown: Selector? = nil,
+                          chips: UIScrollView? = nil) -> UIView {
+        let row = UIStackView()
+        row.axis = .vertical
+        row.spacing = 4
+        let lab = UILabel()
+        lab.text = label
+        lab.font = UIFont.systemFont(ofSize: 13)
+        lab.textColor = UIColor.gray
+        lab.numberOfLines = 0
+        row.addArrangedSubview(lab)
+
+        field.text = value
+        field.placeholder = placeholder
+        field.font = UIFont.systemFont(ofSize: 16)
+        field.backgroundColor = .white
+        field.layer.cornerRadius = 8
+        field.clearButtonMode = .whileEditing
+        field.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 10, height: 1))
+        field.leftViewMode = .always
+        field.heightAnchor.constraint(equalToConstant: 44).isActive = true
+
+        if let dropdown = dropdown {
+            let drop = UIButton(type: .system)
+            drop.setTitle("▾", for: .normal)
+            drop.titleLabel?.font = UIFont.systemFont(ofSize: 20)
+            drop.backgroundColor = .white
+            drop.layer.cornerRadius = 8
+            drop.widthAnchor.constraint(equalToConstant: 48).isActive = true
+            drop.addTarget(self, action: dropdown, for: .touchUpInside)
+            let h = UIStackView(arrangedSubviews: [field, drop])
+            h.axis = .horizontal
+            h.spacing = 8
+            row.addArrangedSubview(h)
+        } else {
+            row.addArrangedSubview(field)
+        }
+        if let chips = chips {
+            chips.showsHorizontalScrollIndicator = false
+            chips.heightAnchor.constraint(equalToConstant: 32).isActive = true
+            row.addArrangedSubview(chips)
+        }
+        return row
+    }
+
+    // MARK: - 片商/分类下拉与快捷签（填过的可选，打字填新就是新增）
+
+    private func refreshOptions() {
+        APIClient.shared.fetchLibrary(query: "", studio: "", category: "",
+                                      dateRange: "", sortOld: false, page: 1) {
+            [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self, case .success(let r) = result else { return }
+                if !r.studios.isEmpty { self.studios = r.studios }
+                if !r.categories.isEmpty { self.categories = r.categories }
+                self.rebuildChips()
+            }
+        }
+    }
+
+    private func rebuildChips() {
+        fillChips(studioChips, options: studios, field: studioField)
+        fillChips(categoryChips, options: categories, field: categoryField)
+        studioChips.isHidden = studios.isEmpty
+        categoryChips.isHidden = categories.isEmpty
+    }
+
+    private func fillChips(_ scroll: UIScrollView, options: [String], field: UITextField) {
+        scroll.subviews.forEach { $0.removeFromSuperview() }
+        var x: CGFloat = 0
+        for opt in options {
+            let b = UIButton(type: .system)
+            b.setTitle(opt, for: .normal)
+            b.titleLabel?.font = UIFont.systemFont(ofSize: 13)
+            b.setTitleColor(WBColor.accent, for: .normal)
+            b.backgroundColor = UIColor.white
+            b.layer.cornerRadius = 14
+            b.layer.borderWidth = 1
+            b.layer.borderColor = WBColor.accent.withAlphaComponent(0.4).cgColor
+            let w = opt.size(withAttributes: [.font: b.titleLabel!.font!]).width + 24
+            b.frame = CGRect(x: x, y: 2, width: w, height: 28)
+            b.addAction(UIAction { [weak field] _ in field?.text = opt }, for: .touchUpInside)
+            scroll.addSubview(b)
+            x += w + 8
+        }
+        scroll.contentSize = CGSize(width: max(x, 1), height: 32)
+    }
+
+    @objc private func studioDropdown() {
+        showDropdown(title: "选片商（没有就打字填新的）", options: studios, field: studioField)
+    }
+
+    @objc private func categoryDropdown() {
+        showDropdown(title: "选分类（没有就打字填新的）", options: categories, field: categoryField)
+    }
+
+    private func showDropdown(title: String, options: [String], field: UITextField) {
+        view.endEditing(true)
+        if options.isEmpty {
+            wbToast("还没有填过的，直接打字填新的就行")
+            field.becomeFirstResponder()
+            return
+        }
+        let sheet = UIAlertController(title: title, message: nil, preferredStyle: .actionSheet)
+        for opt in options {
+            sheet.addAction(UIAlertAction(title: opt, style: .default) { _ in
+                field.text = opt
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "打字填新的", style: .default) { _ in
+            field.becomeFirstResponder()
+        })
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = field
+            pop.sourceRect = field.bounds
+        }
+        present(sheet, animated: true, completion: nil)
+    }
+
+    // MARK: - 键盘
+
+    private func keyboardToolbar() -> UIToolbar {
+        let bar = UIToolbar()
+        bar.sizeToFit()
+        bar.items = [
+            UIBarButtonItem(title: "上一个", style: .plain,
+                            target: self, action: #selector(prevField)),
+            UIBarButtonItem(title: "下一个", style: .plain,
+                            target: self, action: #selector(nextField)),
+            UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil),
+            UIBarButtonItem(title: "完成", style: .done,
+                            target: self, action: #selector(dismissKeyboard))
+        ]
+        return bar
+    }
+
+    @objc private func dismissKeyboard() { view.endEditing(true) }
+
+    @objc private func prevField() { moveField(step: -1) }
+    @objc private func nextField() { moveField(step: 1) }
+
+    private func moveField(step: Int) {
+        guard let cur = activeField, let i = allFields.firstIndex(of: cur) else { return }
+        let j = i + step
+        if j < 0 || j >= allFields.count {
+            view.endEditing(true)
+        } else {
+            allFields[j].becomeFirstResponder()
+        }
+    }
+
+    func textFieldDidBeginEditing(_ textField: UITextField) {
+        activeField = textField
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self = self, self.activeField === textField else { return }
+            let rect = textField.convert(textField.bounds, to: self.scrollView)
+            self.scrollView.scrollRectToVisible(
+                rect.insetBy(dx: 0, dy: -60), animated: true)
+        }
+    }
+
+    func textFieldDidEndEditing(_ textField: UITextField) {
+        if activeField === textField { activeField = nil }
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        activeField = textField
+        moveField(step: 1)
+        return true
+    }
+
+    @objc private func keyboardWillShow(_ note: Notification) {
+        let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
+        let h = frame?.height ?? 0
+        scrollView.contentInset.bottom = h
+        scrollView.verticalScrollIndicatorInsets.bottom = h
+    }
+
+    @objc private func keyboardWillHide(_ note: Notification) {
+        scrollView.contentInset.bottom = 0
+        scrollView.verticalScrollIndicatorInsets.bottom = 0
+    }
+
+    // MARK: - 封面：相册 / 选帧
+
     @objc private func pickCover() {
+        view.endEditing(true)
         let picker = UIImagePickerController()
         picker.sourceType = .photoLibrary
         picker.mediaTypes = ["public.image"]
@@ -572,6 +850,30 @@ final class LibraryEditViewController: UIViewController,
         picker.dismiss(animated: true, completion: nil)
         let image = (info[.editedImage] as? UIImage) ?? (info[.originalImage] as? UIImage)
         guard let image = image else { return }
+        uploadCover(image)
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true, completion: nil)
+    }
+
+    @objc private func pickFrame() {
+        view.endEditing(true)
+        guard !item.url.isEmpty, URL(string: item.url) != nil else {
+            wbAlert("选不了帧", "这部片子没有能打开的视频链接，先点刷新换链再来选帧")
+            return
+        }
+        let vc = LibraryFramePickerViewController(
+            videoURLString: item.url, durationSec: item.durationSec ?? 0)
+        vc.onPick = { [weak self] image in
+            self?.uploadCover(image)
+        }
+        let nav = UINavigationController(rootViewController: vc)
+        nav.modalPresentationStyle = .fullScreen
+        present(nav, animated: true, completion: nil)
+    }
+
+    private func uploadCover(_ image: UIImage) {
         coverView.image = image
         // 封面图走服务器上传（图片不受 10MB 限制），拿到地址保存时一起存，
         // 服务器记手动封面，以后换链新封面不覆盖老板自己换的。
@@ -597,9 +899,7 @@ final class LibraryEditViewController: UIViewController,
         }
     }
 
-    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-        picker.dismiss(animated: true, completion: nil)
-    }
+    // MARK: - 保存 / 移出
 
     private func parseDuration(_ text: String) -> Double? {
         let parts = text.trimmingCharacters(in: .whitespaces).split(separator: ":")
@@ -617,11 +917,15 @@ final class LibraryEditViewController: UIViewController,
     }
 
     @objc private func saveTapped() {
+        view.endEditing(true)
+        func clean(_ f: UITextField) -> String {
+            (f.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         APIClient.shared.updateLibrary(
             id: item.id,
-            title: titleField.text ?? "",
-            studio: studioField.text ?? "",
-            category: categoryField.text ?? "",
+            title: clean(titleField),
+            studio: clean(studioField),
+            category: clean(categoryField),
             durationSec: parseDuration(durationField.text ?? ""),
             dateTs: parseDate(dateField.text ?? ""),
             coverURL: pickedCoverURL) { [weak self] result in
@@ -638,6 +942,7 @@ final class LibraryEditViewController: UIViewController,
     }
 
     @objc private func removeTapped() {
+        view.endEditing(true)
         let sheet = UIAlertController(title: "移出资源库？",
                                       message: "影片还在群里，只是不在资源库海报墙显示",
                                       preferredStyle: .alert)
@@ -656,5 +961,271 @@ final class LibraryEditViewController: UIViewController,
         })
         sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
         present(sheet, animated: true, completion: nil)
+    }
+}
+
+// MARK: - 从影片选一帧当封面：拖进度条找画面，点「用这一帧」
+
+final class LibraryFramePickerViewController: UIViewController {
+    var onPick: ((UIImage) -> Void)?
+
+    private let videoURLString: String
+    private var durationSec: Double
+    private var player: AVPlayer?
+    private var playerLayer: AVPlayerLayer?
+    private var timeObserver: Any?
+    private let videoBox = UIView()
+    private let slider = UISlider()
+    private let timeLabel = UILabel()
+    private let playButton = UIButton(type: .system)
+    private var scrubbing = false
+    private var capturing = false
+
+    init(videoURLString: String, durationSec: Double) {
+        self.videoURLString = videoURLString
+        self.durationSec = durationSec
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "选一帧当封面"
+        view.backgroundColor = .black
+        navigationItem.leftBarButtonItem = UIBarButtonItem(
+            title: "取消", style: .plain, target: self, action: #selector(cancelTapped))
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            title: "用这一帧", style: .done, target: self, action: #selector(useFrameTapped))
+
+        videoBox.backgroundColor = UIColor(white: 0.12, alpha: 1)
+        videoBox.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(videoBox)
+
+        let hint = UILabel()
+        hint.text = "拖下面进度条找画面，也可以播放着找，找到点右上角「用这一帧」"
+        hint.font = UIFont.systemFont(ofSize: 13)
+        hint.textColor = UIColor.lightGray
+        hint.numberOfLines = 0
+        hint.textAlignment = .center
+        hint.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(hint)
+
+        slider.minimumValue = 0
+        slider.maximumValue = Float(max(durationSec, 1))
+        slider.addTarget(self, action: #selector(sliderChanged), for: .valueChanged)
+        slider.addTarget(self, action: #selector(sliderEnded),
+                         for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        slider.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(slider)
+
+        timeLabel.text = "0:00"
+        timeLabel.font = UIFont.monospacedDigitSystemFont(ofSize: 15, weight: .medium)
+        timeLabel.textColor = .white
+        timeLabel.textAlignment = .center
+        timeLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(timeLabel)
+
+        playButton.setTitle("播放", for: .normal)
+        playButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: 16)
+        playButton.addTarget(self, action: #selector(playTapped), for: .touchUpInside)
+        let backButton = UIButton(type: .system)
+        backButton.setTitle("退10秒", for: .normal)
+        backButton.addTarget(self, action: #selector(backTapped), for: .touchUpInside)
+        let fwdButton = UIButton(type: .system)
+        fwdButton.setTitle("进10秒", for: .normal)
+        fwdButton.addTarget(self, action: #selector(fwdTapped), for: .touchUpInside)
+        let row = UIStackView(arrangedSubviews: [backButton, playButton, fwdButton])
+        row.axis = .horizontal
+        row.distribution = .fillEqually
+        row.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(row)
+
+        NSLayoutConstraint.activate([
+            videoBox.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
+            videoBox.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            videoBox.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            videoBox.heightAnchor.constraint(equalTo: videoBox.widthAnchor, multiplier: 0.75),
+
+            hint.topAnchor.constraint(equalTo: videoBox.bottomAnchor, constant: 12),
+            hint.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            hint.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+
+            slider.topAnchor.constraint(equalTo: hint.bottomAnchor, constant: 16),
+            slider.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            slider.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+
+            timeLabel.topAnchor.constraint(equalTo: slider.bottomAnchor, constant: 8),
+            timeLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+
+            row.topAnchor.constraint(equalTo: timeLabel.bottomAnchor, constant: 14),
+            row.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            row.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+            row.heightAnchor.constraint(equalToConstant: 44)
+        ])
+
+        setupPlayer()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        playerLayer?.frame = videoBox.bounds
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        player?.pause()
+    }
+
+    deinit {
+        if let obs = timeObserver { player?.removeTimeObserver(obs) }
+    }
+
+    private func setupPlayer() {
+        guard let url = URL(string: videoURLString) else { return }
+        var headers: [String: String] = [:]
+        if ImageLoader.isServeo(url) {
+            headers["serveo-skip-browser-warning"] = "true"
+        }
+        if let base = URL(string: APIClient.shared.baseURLString),
+           url.host == base.host,
+           let t = APIClient.shared.token, !t.isEmpty {
+            headers["X-Token"] = t
+        }
+        let options: [String: Any]? = headers.isEmpty ? nil
+            : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+        let asset = AVURLAsset(url: url, options: options)
+        let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+        self.player = player
+        let layer = AVPlayerLayer(player: player)
+        layer.videoGravity = .resizeAspect
+        videoBox.layer.addSublayer(layer)
+        playerLayer = layer
+        // 时长没登记时从影片本身读，读到再把进度条拉满
+        asset.loadValuesAsynchronously(forKeys: ["duration"]) { [weak self] in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                let d = CMTimeGetSeconds(asset.duration)
+                if d.isFinite && d > 0 {
+                    self.durationSec = d
+                    self.slider.maximumValue = Float(d)
+                    self.updateTimeLabel(seconds: Double(self.slider.value))
+                }
+            }
+        }
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
+            queue: .main) { [weak self] time in
+            guard let self = self, !self.scrubbing else { return }
+            let sec = CMTimeGetSeconds(time)
+            if sec.isFinite {
+                self.slider.value = Float(sec)
+                self.updateTimeLabel(seconds: sec)
+            }
+            self.playButton.setTitle(
+                self.player?.rate == 0 ? "播放" : "暂停", for: .normal)
+        }
+    }
+
+    private func updateTimeLabel(seconds: Double) {
+        func fmt(_ s: Double) -> String {
+            let t = max(0, Int(s.rounded()))
+            let h = t / 3600, m = (t % 3600) / 60, sec = t % 60
+            return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec)
+                         : String(format: "%d:%02d", m, sec)
+        }
+        timeLabel.text = durationSec > 0
+            ? "\(fmt(seconds)) / \(fmt(durationSec))" : fmt(seconds)
+    }
+
+    private func seek(to seconds: Double) {
+        let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        // 隧道拉流精确跳帧慢，给 2 秒容容差，画面附近就行
+        let tol = CMTime(seconds: 2, preferredTimescale: 600)
+        player?.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)
+    }
+
+    @objc private func sliderChanged() {
+        scrubbing = true
+        player?.pause()
+        playButton.setTitle("播放", for: .normal)
+        updateTimeLabel(seconds: Double(slider.value))
+        seek(to: Double(slider.value))
+    }
+
+    @objc private func sliderEnded() {
+        scrubbing = false
+        seek(to: Double(slider.value))
+    }
+
+    @objc private func playTapped() {
+        guard let player = player else { return }
+        if player.rate == 0 {
+            player.play()
+            playButton.setTitle("暂停", for: .normal)
+        } else {
+            player.pause()
+            playButton.setTitle("播放", for: .normal)
+        }
+    }
+
+    @objc private func backTapped() { jump(step: -10) }
+    @objc private func fwdTapped() { jump(step: 10) }
+
+    private func jump(step: Double) {
+        let cur = player.map { CMTimeGetSeconds($0.currentTime()) } ?? 0
+        let target = min(max(0, (cur.isFinite ? cur : 0) + step),
+                         durationSec > 0 ? durationSec : .greatestFiniteMagnitude)
+        slider.value = Float(target)
+        updateTimeLabel(seconds: target)
+        seek(to: target)
+    }
+
+    @objc private func cancelTapped() {
+        player?.pause()
+        dismiss(animated: true, completion: nil)
+    }
+
+    @objc private func useFrameTapped() {
+        if capturing { return }
+        guard let url = URL(string: videoURLString) else { return }
+        capturing = true
+        player?.pause()
+        let sec = Double(slider.value)
+        wbToast("正在截这一帧…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var headers: [String: String] = [:]
+            if ImageLoader.isServeo(url) {
+                headers["serveo-skip-browser-warning"] = "true"
+            }
+            if let base = URL(string: APIClient.shared.baseURLString),
+               url.host == base.host,
+               let t = APIClient.shared.token, !t.isEmpty {
+                headers["X-Token"] = t
+            }
+            let options: [String: Any]? = headers.isEmpty ? nil
+                : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+            let asset = AVURLAsset(url: url, options: options)
+            let gen = AVAssetImageGenerator(asset: asset)
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: 720, height: 720)
+            gen.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
+            gen.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
+            var image: UIImage? = nil
+            if let cg = try? gen.copyCGImage(
+                at: CMTime(seconds: sec, preferredTimescale: 600), actualTime: nil) {
+                image = UIImage(cgImage: cg)
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.capturing = false
+                if let image = image {
+                    self.dismiss(animated: true) { self.onPick?(image) }
+                } else {
+                    self.wbAlert("这一帧没截到",
+                                 "隧道拉流慢，换个时间点再试，或者先播放几秒再截")
+                }
+            }
+        }
     }
 }
