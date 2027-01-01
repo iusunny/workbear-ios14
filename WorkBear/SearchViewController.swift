@@ -10,6 +10,8 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
     /// 点词条时回调（回到原窗口定位）；没设就自己推一个定位好的窗口
     var onSelectMessage: ((Message, String) -> Void)?
 
+    /// 搜索页也显示聊天背景（全局一份，点搜索不打断播放）
+    private let bgView = WBChatBackgroundView()
     private let searchBar = UISearchBar()
     private let tableView = UITableView()
     private let emptyLabel = UILabel()
@@ -28,8 +30,17 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
         super.viewDidLoad()
         title = "搜索记录"
         view.backgroundColor = UIColor.white
+        bgView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(bgView)
+        bgView.wbPin(to: view)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appearanceChanged),
+            name: .wbAppearanceChanged, object: nil)
 
         searchBar.placeholder = "在\(scopeTitle)里搜"
+        // 搜索框半透明，底下背景看得见
+        searchBar.backgroundImage = UIImage()
+        searchBar.barTintColor = UIColor.white.withAlphaComponent(0.85)
         searchBar.delegate = self
         searchBar.returnKeyType = .search
         searchBar.translatesAutoresizingMaskIntoConstraints = false
@@ -37,13 +48,18 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
 
         tableView.dataSource = self
         tableView.delegate = self
+        tableView.backgroundColor = .clear
         tableView.register(SearchCell.self, forCellReuseIdentifier: "SearchCell")
         tableView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tableView)
 
         emptyLabel.text = "输入关键词，点搜索\n只搜\(scopeTitle)里的记录"
         emptyLabel.numberOfLines = 0
-        emptyLabel.textColor = UIColor.gray
+        emptyLabel.textColor = UIColor.white
+        emptyLabel.layer.shadowColor = UIColor.black.cgColor
+        emptyLabel.layer.shadowOpacity = 0.6
+        emptyLabel.layer.shadowRadius = 3
+        emptyLabel.layer.shadowOffset = .zero
         emptyLabel.textAlignment = .center
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(emptyLabel)
@@ -67,6 +83,20 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.searchBar.becomeFirstResponder()
         }
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        bgView.setActive(true)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        bgView.setActive(false)
+    }
+
+    @objc private func appearanceChanged() {
+        bgView.reload()
     }
 
     func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
@@ -149,7 +179,9 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
             snippet(body: body, query: currentQuery), query: currentQuery)
         cell.textLabel?.numberOfLines = 2
         cell.detailTextLabel?.text = "\(msg.displayName) · \(scopeTitle) · \(WBFormat.time(msg.ts))"
-        cell.detailTextLabel?.textColor = UIColor.gray
+        cell.detailTextLabel?.textColor = UIColor.darkGray
+        // 结果行半透明白底，压在背景上字看得清，背景也透得出来
+        cell.backgroundColor = UIColor.white.withAlphaComponent(0.82)
         return cell
     }
 

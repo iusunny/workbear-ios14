@@ -392,7 +392,8 @@ final class WBAerialPlayer {
 
     /// 当前段快播完/已播完就切下一段（预加载好的直接接上）
     private func checkNearEnd() {
-        guard layerCount > 0, WBAerial.canPlayNow,
+        guard WBAerial.canPlayNow,
+              UIApplication.shared.applicationState != .background,
               WBAppearance.bgKind == "aerial",
               let item = currentItemRef, player.currentItem === item
         else { return }
@@ -414,8 +415,9 @@ final class WBAerialPlayer {
     }
 
     func unregisterLayer() {
+        // 页面切换不停播：去搜索/设置/私聊航拍接着播，声音画面不断。
+        // 只有退后台/锁屏才停（refreshPlayback 里判断）。
         layerCount = max(0, layerCount - 1)
-        if layerCount == 0 { player.pause() }
     }
 
     private func makeItem(url: URL) -> AVPlayerItem {
@@ -473,7 +475,8 @@ final class WBAerialPlayer {
     /// 把下一段排进队列预加载。只在有页面在看、且现在能播
     /// （仅 WiFi 没连 WiFi 时不偷偷费流量预加载）时才排。
     private func ensureNext() {
-        guard layerCount > 0, WBAerial.canPlayNow,
+        guard WBAerial.canPlayNow,
+              UIApplication.shared.applicationState != .background,
               let current = currentItemRef,
               player.currentItem === current else { return }
         let list = WBAerial.playlist
@@ -535,7 +538,7 @@ final class WBAerialPlayer {
             queue: .main) { [weak self] _ in
             // 中途缓冲卡住：推一把接着播，别停在那一帧
             guard let self = self, playerItem === self.currentItemRef,
-                  self.layerCount > 0, WBAerial.canPlayNow,
+                  WBAerial.canPlayNow,
                   WBAppearance.bgKind == "aerial" else { return }
             self.player.play()
         })
@@ -629,7 +632,7 @@ final class WBAerialPlayer {
             guard let self = self, playerItem === self.currentItemRef,
                   self.loadedIndex == idx,
                   playerItem.status != .readyToPlay,
-                  self.layerCount > 0, WBAerial.canPlayNow else { return }
+                  WBAerial.canPlayNow else { return }
             self.handleItemFailure(playerItem, index: idx)
         }
         stallWork = work
@@ -641,7 +644,9 @@ final class WBAerialPlayer {
     }
 
     func refreshPlayback() {
-        guard layerCount > 0, WBAppearance.bgKind == "aerial" else {
+        // 页面切换不停播（搜索/设置/私聊），退后台才停
+        guard WBAppearance.bgKind == "aerial",
+              UIApplication.shared.applicationState != .background else {
             player.pause()
             return
         }

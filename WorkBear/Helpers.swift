@@ -641,8 +641,10 @@ enum WBAppearance {
 /// 以前群聊、私聊、预览各有一个播放器，进私聊时群聊那份还在播，
 /// 画面声音叠一起。现在全 App 只有这一份：视频一个 AVPlayer、
 /// 单独声音一个 AVAudioPlayer、航拍一个共用播放器。
-/// 每个页面只挂一层画面（AVPlayerLayer），当前页出现才播，
-/// 离开当前页就停，回来接着原进度播，不重头、不叠加。
+/// 每个页面只挂一层画面（AVPlayerLayer）。
+/// 2027-01-01 老板改规矩：点搜索不打断背景、切设置/私聊返回声音
+/// 不能断一下。所以页面切换一律不停播，App 在前台背景就一直播，
+/// 只有退到后台/锁屏才停（系统也会停视频），回来接着播。
 final class WBSharedBackground {
     static let shared = WBSharedBackground()
     let videoPlayer = AVPlayer()
@@ -667,8 +669,16 @@ final class WBSharedBackground {
                        name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
         nc.addObserver(self, selector: #selector(audioInterrupted(_:)),
                        name: AVAudioSession.interruptionNotification, object: nil)
+        nc.addObserver(self, selector: #selector(enteredBackground),
+                       name: UIApplication.didEnterBackgroundNotification, object: nil)
         nc.addObserver(self, selector: #selector(appearanceChanged),
                        name: .wbAppearanceChanged, object: nil)
+    }
+
+    @objc private func enteredBackground() {
+        audioSessionReady = false
+        refreshPlayback()
+        WBAerialPlayer.shared.refreshPlayback()
     }
 
     @objc private func audioInterrupted(_ note: Notification) {
@@ -786,14 +796,20 @@ final class WBSharedBackground {
         WBAerialPlayer.shared.refreshPlayback()
     }
 
+    private var audioSessionReady = false
     func refreshPlayback() {
-        let shouldPlay = activeCount > 0
+        // 页面切换不停播（搜索/设置/私聊来回切声音不断），
+        // 只有 App 退到后台才停
+        let shouldPlay = UIApplication.shared.applicationState != .background
         videoPlayer.isMuted = WBAppearance.bgMuted || WBAppearance.hasSeparateAudio
         if shouldPlay, !WBAppearance.bgMuted,
-           WBAppearance.hasBackground || WBAppearance.hasSeparateAudio {
+           WBAppearance.hasBackground || WBAppearance.hasSeparateAudio,
+           !audioSessionReady {
+            // 音频会话只设一次，反复 setActive 会让声音断一下
             try? AVAudioSession.sharedInstance().setCategory(
                 .playback, mode: .default, options: [.mixWithOthers])
             try? AVAudioSession.sharedInstance().setActive(true)
+            audioSessionReady = true
         }
         if shouldPlay, WBAppearance.bgKind == "video",
            videoPlayer.currentItem != nil {
