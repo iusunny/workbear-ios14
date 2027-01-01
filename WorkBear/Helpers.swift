@@ -222,6 +222,7 @@ enum WBVideoLinkResolver {
 // MARK: - 外观：字号 + 聊天背景（图片/视频，本地/在线）
 
 import AVFoundation
+import Photos
 
 extension Notification.Name {
     static let wbAppearanceChanged = Notification.Name("wb.appearanceChanged")
@@ -246,6 +247,41 @@ enum WBAppearance {
     static var bgSource: String {
         get { d.string(forKey: "wb.bgSource") ?? "" }
         set { d.set(newValue, forKey: "wb.bgSource") }
+    }
+    /// 相册原文件直调：只记 PHAsset 标识，不复制、不压缩。
+    /// 相册里删了原文件背景就没了（老板已确认要这种）。
+    static var bgAssetId: String {
+        get { d.string(forKey: "wb.bgAssetId") ?? "" }
+        set { d.set(newValue, forKey: "wb.bgAssetId") }
+    }
+    /// 背景版本号：每次换背景/换单独声音都 +1。
+    /// 以前新旧背景存同一个文件名（chat-background.mp4/.jpg），
+    /// 路径没变，聊天页和外观预览都以为没换、不刷新，要关软件重开才变。
+    /// 现在文件也用唯一名，版本号再兜底，换了立刻认得出来。
+    static var bgRevision: Int {
+        get { d.integer(forKey: "wb.bgRevision") }
+        set { d.set(newValue, forKey: "wb.bgRevision") }
+    }
+    static func bumpBgRevision() { bgRevision += 1 }
+    /// 单独声音版本号：换声音只动声音，不重载画面；换画面也不清声音
+    static var audioRevision: Int {
+        get { d.integer(forKey: "wb.audioRevision") }
+        set { d.set(newValue, forKey: "wb.audioRevision") }
+    }
+    static func bumpAudioRevision() { audioRevision += 1 }
+    static var bgPictureSignature: String {
+        [bgKind, bgPath, bgAssetId, bgContentMode,
+         "\(bgClipStart)", "\(bgClipEnd)", "\(bgRevision)"].joined(separator: "|")
+    }
+    static var bgAudioSignature: String {
+        [bgAudioPath, "\(bgMuted)", "\(audioRevision)"].joined(separator: "|")
+    }
+    /// 背景签名（不含变暗/字体/字号：那几样不该重载视频）。
+    /// 聊天页和外观预览共用这一份，免得两边判断不一致、预览不变。
+    static var bgSignature: String {
+        [bgKind, bgPath, bgAssetId, bgContentMode, "\(bgMuted)",
+         "\(bgClipStart)", "\(bgClipEnd)", bgAudioPath,
+         "\(bgRevision)"].joined(separator: "|")
     }
     /// 背景铺满方式：fill 填充铺满裁边 / fit 完整适配留边 / original 原始大小居中
     static var bgContentMode: String {
@@ -302,14 +338,16 @@ enum WBAppearance {
         !bgAudioPath.isEmpty && FileManager.default.fileExists(atPath: bgAudioPath)
     }
     static func clearSeparateAudio() {
-        if !bgAudioPath.isEmpty { try? FileManager.default.removeItem(atPath: bgAudioPath) }
-        bgAudioPath = ""; bgAudioSource = ""; notify()
+        let old = bgAudioPath
+        bgAudioPath = ""; bgAudioSource = ""; bumpAudioRevision(); notify()
+        if !old.isEmpty { try? FileManager.default.removeItem(atPath: old) }
     }
     static func setLocalAudio(from url: URL, completion: @escaping (Bool) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let ext = url.pathExtension.isEmpty ? "m4a" : url.pathExtension
             let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            let dest = dir.appendingPathComponent("chat-background-audio.\(ext)")
+            let dest = dir.appendingPathComponent(
+                "chat-background-audio-\(UUID().uuidString).\(ext)")
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
@@ -318,8 +356,13 @@ enum WBAppearance {
                 }
                 try FileManager.default.copyItem(at: url, to: dest)
                 DispatchQueue.main.async {
+                    let old = bgAudioPath
                     bgAudioPath = dest.path; bgAudioSource = "本地文件"
-                    bgMuted = false; notify(); completion(true)
+                    bumpAudioRevision(); bgMuted = false; notify()
+                    if !old.isEmpty, old != dest.path {
+                        try? FileManager.default.removeItem(atPath: old)
+                    }
+                    completion(true)
                 }
             } catch { DispatchQueue.main.async { completion(false) } }
         }
@@ -339,34 +382,181 @@ enum WBAppearance {
                 return
             }
             let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            let dest = dir.appendingPathComponent("chat-background-audio.\(ext)")
+            let dest = dir.appendingPathComponent(
+                "chat-background-audio-\(UUID().uuidString).\(ext)")
             do {
                 if FileManager.default.fileExists(atPath: dest.path) {
                     try FileManager.default.removeItem(at: dest)
                 }
                 try FileManager.default.moveItem(at: tmp, to: dest)
                 DispatchQueue.main.async {
+                    let old = bgAudioPath
                     bgAudioPath = dest.path; bgAudioSource = urlString
-                    bgMuted = false; notify()
+                    bumpAudioRevision(); bgMuted = false; notify()
+                    if !old.isEmpty, old != dest.path {
+                        try? FileManager.default.removeItem(atPath: old)
+                    }
                     completion(true, "背景声音设好了，和画面分开播")
                 }
             } catch { DispatchQueue.main.async { completion(false, "存声音失败") } }
         }.resume()
     }
+    // MARK: 最近背景（最多 6 个缩略图，在线的也进，超了删最旧）
+    struct RecentBg: Codable {
+        var id: String
+        var kind: String
+        var assetId: String
+        var path: String
+        var source: String
+        var thumbPath: String
+        var ts: Double
+    }
+    static var recentBgs: [RecentBg] {
+        get {
+            guard let data = d.data(forKey: "wb.recentBgs"),
+                  let list = try? JSONDecoder().decode([RecentBg].self, from: data)
+            else { return [] }
+            return list
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                d.set(data, forKey: "wb.recentBgs")
+            }
+        }
+    }
+    private static func thumbDir() -> URL {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("bg-thumbs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+    private static func saveThumb(_ image: UIImage, id: String) -> String {
+        // 缩略图只是小图预览，压小不影响背景原文件
+        let target: CGFloat = 180
+        let scale = min(1, target / max(image.size.width, image.size.height))
+        let size = CGSize(width: max(1, image.size.width * scale),
+                          height: max(1, image.size.height * scale))
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let small = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
+        guard let data = small.jpegData(compressionQuality: 0.7) else { return "" }
+        let dest = thumbDir().appendingPathComponent("\(id).jpg")
+        do { try data.write(to: dest); return dest.path } catch { return "" }
+    }
+    private static func makeThumb(for entry: RecentBg) {
+        let finish: (UIImage?) -> Void = { image in
+            guard let image = image else { return }
+            let path = saveThumb(image, id: entry.id)
+            guard !path.isEmpty else { return }
+            DispatchQueue.main.async {
+                var list = recentBgs
+                if let i = list.firstIndex(where: { $0.id == entry.id }) {
+                    list[i].thumbPath = path
+                    recentBgs = list
+                    notify()
+                }
+            }
+        }
+        if !entry.assetId.isEmpty,
+           let asset = PHAsset.fetchAssets(withLocalIdentifiers: [entry.assetId],
+                                           options: nil).firstObject {
+            let opt = PHImageRequestOptions()
+            opt.isNetworkAccessAllowed = true
+            opt.deliveryMode = .highQualityFormat
+            PHImageManager.default().requestImage(
+                for: asset, targetSize: CGSize(width: 240, height: 240),
+                contentMode: .aspectFill, options: opt) { image, _ in finish(image) }
+        } else if entry.kind == "video", !entry.path.isEmpty {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let asset = AVURLAsset(url: URL(fileURLWithPath: entry.path))
+                let gen = AVAssetImageGenerator(asset: asset)
+                gen.appliesPreferredTrackTransform = true
+                gen.maximumSize = CGSize(width: 240, height: 240)
+                let cg = try? gen.copyCGImage(
+                    at: CMTime(seconds: 0.5, preferredTimescale: 600), actualTime: nil)
+                finish(cg.map { UIImage(cgImage: $0) })
+            }
+        } else if !entry.path.isEmpty {
+            finish(UIImage(contentsOfFile: entry.path))
+        }
+    }
+    /// 新背景进最近列表最前；同相册文件/同链接去重；超过 6 个删最旧
+    /// （删它的缓存文件和缩略图，相册原文件不删）。
+    /// 只动画面记录，单独声音 bgAudioPath 不碰。
+    static func addRecent(kind: String, assetId: String, path: String, source: String) {
+        var list = recentBgs
+        let dup = list.filter {
+            (!assetId.isEmpty && $0.assetId == assetId)
+                || (!path.isEmpty && $0.path == path)
+                || (source.hasPrefix("http") && $0.source == source)
+        }
+        list.removeAll { e in dup.contains(where: { $0.id == e.id }) }
+        let entry = RecentBg(id: UUID().uuidString, kind: kind, assetId: assetId,
+                             path: path, source: source, thumbPath: "",
+                             ts: Date().timeIntervalSince1970)
+        list.insert(entry, at: 0)
+        var evicted: [RecentBg] = []
+        while list.count > 6 { evicted.append(list.removeLast()) }
+        recentBgs = list
+        for e in dup + evicted {
+            if !e.thumbPath.isEmpty { try? FileManager.default.removeItem(atPath: e.thumbPath) }
+            if !e.path.isEmpty, e.path != bgPath,
+               !list.contains(where: { $0.path == e.path }) {
+                try? FileManager.default.removeItem(atPath: e.path)
+            }
+        }
+        makeThumb(for: entry)
+    }
+    /// 点缩略图换回这个背景：只换画面，单独声音保留不清。
+    static func applyRecent(_ entry: RecentBg) {
+        bgKind = entry.kind; bgPath = entry.path
+        bgAssetId = entry.assetId; bgSource = entry.source
+        bumpBgRevision(); notify()
+        var list = recentBgs
+        list.removeAll { $0.id == entry.id }
+        list.insert(entry, at: 0)
+        recentBgs = list
+        notify()
+    }
+    static func seedRecentIfNeeded() {
+        guard recentBgs.isEmpty, hasBackground else { return }
+        addRecent(kind: bgKind, assetId: bgAssetId, path: bgPath, source: bgSource)
+    }
+    private static func cleanupOldBgFile(_ old: String) {
+        // 还在最近 6 个里就留着，点缩略图还能换回来
+        guard !old.isEmpty, old != bgPath,
+              !recentBgs.contains(where: { $0.path == old }) else { return }
+        try? FileManager.default.removeItem(atPath: old)
+    }
     static var hasBackground: Bool {
-        !bgKind.isEmpty && !bgPath.isEmpty
-            && FileManager.default.fileExists(atPath: bgPath)
+        guard !bgKind.isEmpty else { return false }
+        if !bgAssetId.isEmpty { return true }
+        return !bgPath.isEmpty && FileManager.default.fileExists(atPath: bgPath)
+    }
+    /// 相册直调设背景：记标识，原文件不复制不压缩，立刻刷新。
+    /// 只换画面，单独声音保留。
+    static func setPhotoBackground(asset: PHAsset, kind: String) {
+        let old = bgPath
+        bgKind = kind; bgPath = ""; bgAssetId = asset.localIdentifier
+        bgSource = "相册原文件（不压缩）"
+        bumpBgRevision(); notify()
+        addRecent(kind: kind, assetId: asset.localIdentifier, path: "",
+                  source: bgSource)
+        cleanupOldBgFile(old)
+        notify()
     }
     static func notify() {
         NotificationCenter.default.post(name: .wbAppearanceChanged, object: nil)
     }
     static func clearBackground() {
-        if !bgPath.isEmpty { try? FileManager.default.removeItem(atPath: bgPath) }
-        bgKind = ""; bgPath = ""; bgSource = ""; notify()
+        // 只清画面，单独声音保留；最近 6 个留着可点回
+        let old = bgPath
+        bgKind = ""; bgPath = ""; bgAssetId = ""; bgSource = ""
+        bumpBgRevision(); notify()
+        cleanupOldBgFile(old)
     }
     private static func bgFileURL(ext: String) -> URL {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return dir.appendingPathComponent("chat-background.\(ext)")
+        return dir.appendingPathComponent("chat-background-\(UUID().uuidString).\(ext)")
     }
     /// 本地图片/视频：复制进 App 存着，原文件删了背景还在
     static func setLocalBackground(from url: URL, kind: String,
@@ -382,7 +572,13 @@ enum WBAppearance {
                 }
                 try FileManager.default.copyItem(at: url, to: dest)
                 DispatchQueue.main.async {
-                    bgKind = kind; bgPath = dest.path; bgSource = "本地文件"; notify()
+                    let old = bgPath
+                    bgKind = kind; bgPath = dest.path; bgAssetId = ""
+                    bgSource = "本地文件"
+                    bumpBgRevision(); notify()
+                    addRecent(kind: kind, assetId: "", path: dest.path, source: bgSource)
+                    cleanupOldBgFile(old)
+                    notify()
                     completion(true)
                 }
             } catch {
@@ -395,7 +591,13 @@ enum WBAppearance {
         let dest = bgFileURL(ext: "jpg")
         do {
             try data.write(to: dest)
-            bgKind = "image"; bgPath = dest.path; bgSource = "本地图片"; notify()
+            let old = bgPath
+            bgKind = "image"; bgPath = dest.path; bgAssetId = ""
+            bgSource = "本地图片"
+            bumpBgRevision(); notify()
+            addRecent(kind: "image", assetId: "", path: dest.path, source: bgSource)
+            cleanupOldBgFile(old)
+            notify()
             completion(true)
         } catch { completion(false) }
     }
@@ -426,7 +628,13 @@ enum WBAppearance {
                 }
                 try FileManager.default.moveItem(at: tmp, to: dest)
                 DispatchQueue.main.async {
-                    bgKind = kind; bgPath = dest.path; bgSource = urlString; notify()
+                    let old = bgPath
+                    bgKind = kind; bgPath = dest.path; bgAssetId = ""
+                    bgSource = urlString
+                    bumpBgRevision(); notify()
+                    addRecent(kind: kind, assetId: "", path: dest.path, source: urlString)
+                    cleanupOldBgFile(old)
+                    notify()
                     completion(true, kind == "video" ? "在线视频背景设好了" : "在线图片背景设好了")
                 }
             } catch {
@@ -445,6 +653,7 @@ final class WBChatBackgroundView: UIView {
     private var endObserver: NSObjectProtocol?
     private var timeObserver: Any?
     private var audioPlayer: AVAudioPlayer?
+    private var playingAudioPath = ""
     private var videoNaturalSize: CGSize = .zero
     /// 外观设置页的预览用：只看画面不出声，免得和聊天页背景声音叠一起
     private let forceMuted: Bool
@@ -489,57 +698,126 @@ final class WBChatBackgroundView: UIView {
             return
         }
         backgroundColor = .black
-        if WBAppearance.bgKind == "video" {
-            imageView.image = nil
-            let item = AVPlayerItem(url: URL(fileURLWithPath: WBAppearance.bgPath))
-            let p = AVPlayer(playerItem: item)
-            // 有单独声音时画面视频静音，声音走单独那条，自由组合不打架
-            p.isMuted = forceMuted || WBAppearance.bgMuted || WBAppearance.hasSeparateAudio
-            if !forceMuted && !WBAppearance.bgMuted {
-                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
-                try? AVAudioSession.sharedInstance().setActive(true)
-            }
-            p.actionAtItemEnd = .none
-            if let track = item.asset.tracks(withMediaType: .video).first {
-                let size = track.naturalSize.applying(track.preferredTransform)
-                videoNaturalSize = CGSize(width: abs(size.width), height: abs(size.height))
-            } else {
-                videoNaturalSize = .zero
-            }
-            let layer = AVPlayerLayer(player: p)
-            switch WBAppearance.bgContentMode {
-            case "fit": layer.videoGravity = .resizeAspect
-            case "original": layer.videoGravity = .resize
-            default: layer.videoGravity = .resizeAspectFill
-            }
-            layer.frame = bounds
-            self.layer.insertSublayer(layer, at: 0)
-            player = p
-            playerLayer = layer
-            endObserver = NotificationCenter.default.addObserver(
-                forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-                self?.seekToClipStart()
-            }
-            // 片段循环：播到选的结束秒就跳回开始秒
-            timeObserver = p.addPeriodicTimeObserver(
-                forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
-                queue: .main) { [weak self] t in
-                let end = WBAppearance.bgClipEnd
-                if end > WBAppearance.bgClipStart, t.seconds >= end {
-                    self?.seekToClipStart()
-                }
-            }
-            seekToClipStart()
+        let revision = WBAppearance.bgRevision
+        if !WBAppearance.bgAssetId.isEmpty {
+            // 相册原文件直调：不复制不压缩，每次按标识向相册要原文件
+            loadPhotoAsset(revision: revision)
+        } else if WBAppearance.bgKind == "video" {
+            setupVideo(item: AVPlayerItem(url: URL(fileURLWithPath: WBAppearance.bgPath)))
         } else {
-            switch WBAppearance.bgContentMode {
-            case "fit": imageView.contentMode = .scaleAspectFit
-            case "original": imageView.contentMode = .center
-            default: imageView.contentMode = .scaleAspectFill
-            }
+            applyImageContentMode()
             imageView.image = UIImage(contentsOfFile: WBAppearance.bgPath)
         }
         setNeedsLayout()
         bringSubviewToFront(dimView)
+    }
+
+    private func applyImageContentMode() {
+        switch WBAppearance.bgContentMode {
+        case "fit": imageView.contentMode = .scaleAspectFit
+        case "original": imageView.contentMode = .center
+        default: imageView.contentMode = .scaleAspectFill
+        }
+    }
+
+    private func loadPhotoAsset(revision: Int) {
+        let assetId = WBAppearance.bgAssetId
+        // 先拿最近缩略图垫着，原文件到了再换，免得黑一下
+        if let entry = WBAppearance.recentBgs.first(where: { $0.assetId == assetId }),
+           !entry.thumbPath.isEmpty {
+            applyImageContentMode()
+            imageView.image = UIImage(contentsOfFile: entry.thumbPath)
+        }
+        guard let asset = PHAsset.fetchAssets(
+            withLocalIdentifiers: [assetId], options: nil).firstObject else {
+            // 相册原文件被删了：背景失效，提示去重选，不假装还在
+            imageView.image = nil
+            backgroundColor = WBColor.chatBackground
+            return
+        }
+        if WBAppearance.bgKind == "video" {
+            let opt = PHVideoRequestOptions()
+            opt.isNetworkAccessAllowed = true
+            opt.version = .original
+            opt.deliveryMode = .highQualityFormat
+            PHImageManager.default().requestAVAsset(forVideo: asset, options: opt) {
+                [weak self] avAsset, _, _ in
+                DispatchQueue.main.async {
+                    guard let self = self,
+                          WBAppearance.bgRevision == revision,
+                          WBAppearance.bgAssetId == assetId,
+                          let avAsset = avAsset else { return }
+                    self.setupVideo(item: AVPlayerItem(asset: avAsset))
+                    self.setNeedsLayout()
+                    self.bringSubviewToFront(self.dimView)
+                }
+            }
+        } else {
+            let opt = PHImageRequestOptions()
+            opt.isNetworkAccessAllowed = true
+            opt.version = .original
+            opt.deliveryMode = .highQualityFormat
+            opt.isSynchronous = false
+            PHImageManager.default().requestImageDataAndOrientation(
+                for: asset, options: opt) { [weak self] data, _, _, _ in
+                DispatchQueue.main.async {
+                    guard let self = self,
+                          WBAppearance.bgRevision == revision,
+                          WBAppearance.bgAssetId == assetId,
+                          let data = data, let image = UIImage(data: data) else { return }
+                    self.applyImageContentMode()
+                    self.imageView.image = image
+                }
+            }
+        }
+    }
+
+    private func setupVideo(item: AVPlayerItem) {
+        imageView.image = nil
+        let p = AVPlayer(playerItem: item)
+        // 有单独声音时画面视频静音，声音走单独那条，自由组合不打架
+        p.isMuted = forceMuted || WBAppearance.bgMuted || WBAppearance.hasSeparateAudio
+        if !forceMuted && !WBAppearance.bgMuted {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
+        p.actionAtItemEnd = .none
+        if let track = item.asset.tracks(withMediaType: .video).first {
+            let size = track.naturalSize.applying(track.preferredTransform)
+            videoNaturalSize = CGSize(width: abs(size.width), height: abs(size.height))
+        } else {
+            videoNaturalSize = .zero
+        }
+        let layer = AVPlayerLayer(player: p)
+        switch WBAppearance.bgContentMode {
+        case "fit": layer.videoGravity = .resizeAspect
+        case "original": layer.videoGravity = .resize
+        default: layer.videoGravity = .resizeAspectFill
+        }
+        layer.frame = bounds
+        self.layer.insertSublayer(layer, at: 0)
+        player = p
+        playerLayer = layer
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            self?.seekToClipStart()
+        }
+        timeObserver = p.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
+            queue: .main) { [weak self] t in
+            let end = WBAppearance.bgClipEnd
+            if end > WBAppearance.bgClipStart, t.seconds >= end {
+                self?.seekToClipStart()
+            }
+        }
+        seekToClipStart()
+    }
+
+    /// 只换声音时走这里：画面视频不重载、不从头播
+    func refreshAudio() {
+        player?.isMuted = forceMuted || WBAppearance.bgMuted
+            || WBAppearance.hasSeparateAudio
+        startSeparateAudioIfNeeded()
     }
 
     /// 外观页拖变暗滑杆时只改这一层，不重载视频
@@ -558,8 +836,13 @@ final class WBChatBackgroundView: UIView {
     }
 
     private func startSeparateAudioIfNeeded() {
+        // 换画面不清声音、也不让单独声音从头播：同一条还在播就别动
+        if !forceMuted, WBAppearance.hasSeparateAudio, !WBAppearance.bgMuted,
+           playingAudioPath == WBAppearance.bgAudioPath,
+           audioPlayer?.isPlaying == true { return }
         audioPlayer?.stop()
         audioPlayer = nil
+        playingAudioPath = ""
         guard !forceMuted, WBAppearance.hasSeparateAudio, !WBAppearance.bgMuted else { return }
         try? AVAudioSession.sharedInstance().setCategory(
             .playback, mode: .default, options: [.mixWithOthers])
@@ -567,6 +850,7 @@ final class WBChatBackgroundView: UIView {
         audioPlayer = try? AVAudioPlayer(
             contentsOf: URL(fileURLWithPath: WBAppearance.bgAudioPath))
         audioPlayer?.numberOfLoops = -1
+        playingAudioPath = WBAppearance.bgAudioPath
         audioPlayer?.play()
     }
 
@@ -609,7 +893,10 @@ final class WBAppearanceSettingsViewController: UIViewController,
     private var fontButtons: [UIButton] = []
     private let modeControl = UISegmentedControl(items: ["填充铺满", "完整适配", "原始大小"])
     private var pickKind = ""
-    private var lastBgSignature = ""
+    private var lastPictureSignature = ""
+    private var lastAudioSignature = ""
+    private let recentStack = UIStackView()
+    private let recentEmpty = UILabel()
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -637,6 +924,7 @@ final class WBAppearanceSettingsViewController: UIViewController,
         ])
 
         stack.addArrangedSubview(makePreview())
+        stack.addArrangedSubview(makeRecentCard())
         stack.addArrangedSubview(makePictureCard())
         stack.addArrangedSubview(makeSoundCard())
         stack.addArrangedSubview(makeFontCard())
@@ -644,7 +932,9 @@ final class WBAppearanceSettingsViewController: UIViewController,
         NotificationCenter.default.addObserver(
             self, selector: #selector(appearanceChanged),
             name: .wbAppearanceChanged, object: nil)
-        lastBgSignature = bgSignatureExcludingDim()
+        lastPictureSignature = WBAppearance.bgPictureSignature
+        lastAudioSignature = WBAppearance.bgAudioSignature
+        WBAppearance.seedRecentIfNeeded()
         refresh()
     }
 
@@ -657,18 +947,20 @@ final class WBAppearanceSettingsViewController: UIViewController,
         }
     }
 
-    private func bgSignatureExcludingDim() -> String {
-        [WBAppearance.bgKind, WBAppearance.bgPath, WBAppearance.bgContentMode,
-         "\(WBAppearance.bgMuted)",
-         "\(WBAppearance.bgClipStart)", "\(WBAppearance.bgClipEnd)",
-         WBAppearance.bgAudioPath].joined(separator: "|")
-    }
-
     @objc private func appearanceChanged() {
-        let sig = bgSignatureExcludingDim()
-        if sig != lastBgSignature {
-            lastBgSignature = sig
+        // 画面/声音分开判断：换画面预览立刻变，换声音不重载画面
+        let pic = WBAppearance.bgPictureSignature
+        let aud = WBAppearance.bgAudioSignature
+        if pic != lastPictureSignature {
+            lastPictureSignature = pic
+            lastAudioSignature = aud
             previewBg.reload()
+        } else {
+            if aud != lastAudioSignature {
+                lastAudioSignature = aud
+                previewBg.refreshAudio()
+            }
+            previewBg.applyDim(WBAppearance.bgDim)
         }
         refresh()
     }
@@ -789,6 +1081,85 @@ final class WBAppearanceSettingsViewController: UIViewController,
         return row
     }
 
+    // MARK: 最近背景缩略图（预览下面一排，最多 6 个）
+
+    private func makeRecentCard() -> UIView {
+        let (card, stack) = makeCard("最近背景（最多 6 个）")
+        recentEmpty.text = "还没用过背景，选一个图片/视频或在线链接后会出现在这里。"
+        recentEmpty.font = UIFont.systemFont(ofSize: 13)
+        recentEmpty.textColor = .gray
+        recentEmpty.numberOfLines = 0
+        stack.addArrangedSubview(recentEmpty)
+        let scroll = UIScrollView()
+        scroll.showsHorizontalScrollIndicator = false
+        recentStack.axis = .horizontal
+        recentStack.alignment = .center
+        recentStack.spacing = 10
+        recentStack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(recentStack)
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.heightAnchor.constraint(equalToConstant: 72).isActive = true
+        NSLayoutConstraint.activate([
+            recentStack.topAnchor.constraint(equalTo: scroll.topAnchor),
+            recentStack.leadingAnchor.constraint(equalTo: scroll.leadingAnchor),
+            recentStack.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
+            recentStack.bottomAnchor.constraint(equalTo: scroll.bottomAnchor),
+            recentStack.heightAnchor.constraint(equalTo: scroll.heightAnchor)
+        ])
+        stack.addArrangedSubview(scroll)
+        stack.addArrangedSubview(noteLabel(
+            "点缩略图立刻换回那个背景（只换画面，单独声音保留）。"
+            + "新加的排最前，超过 6 个最旧的自动删；在线背景也在这里。"))
+        return card
+    }
+
+    private func rebuildRecentThumbs() {
+        for v in recentStack.arrangedSubviews {
+            recentStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        let list = WBAppearance.recentBgs
+        recentEmpty.isHidden = !list.isEmpty
+        for (i, entry) in list.enumerated() {
+            let b = UIButton(type: .custom)
+            b.tag = i
+            b.layer.cornerRadius = 10
+            b.clipsToBounds = true
+            b.backgroundColor = UIColor(red: 0.85, green: 0.85, blue: 0.85, alpha: 1)
+            b.widthAnchor.constraint(equalToConstant: 64).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 64).isActive = true
+            if !entry.thumbPath.isEmpty,
+               let img = UIImage(contentsOfFile: entry.thumbPath) {
+                b.setBackgroundImage(img, for: .normal)
+                b.contentMode = .scaleAspectFill
+            }
+            if entry.kind == "video" {
+                b.setTitle("▶", for: .normal)
+                b.setTitleColor(.white, for: .normal)
+                b.titleLabel?.font = UIFont.systemFont(ofSize: 20)
+                b.titleLabel?.layer.shadowColor = UIColor.black.cgColor
+                b.titleLabel?.layer.shadowOpacity = 0.8
+                b.titleLabel?.layer.shadowRadius = 3
+                b.titleLabel?.layer.shadowOffset = .zero
+            }
+            let isCurrent = WBAppearance.hasBackground
+                && entry.kind == WBAppearance.bgKind
+                && ((!entry.assetId.isEmpty && entry.assetId == WBAppearance.bgAssetId)
+                    || (!entry.path.isEmpty && entry.path == WBAppearance.bgPath))
+            b.layer.borderWidth = isCurrent ? 3 : 0
+            b.layer.borderColor = WBColor.accent.cgColor
+            b.addTarget(self, action: #selector(recentTapped(_:)), for: .touchUpInside)
+            recentStack.addArrangedSubview(b)
+        }
+    }
+
+    @objc private func recentTapped(_ sender: UIButton) {
+        let list = WBAppearance.recentBgs
+        guard list.indices.contains(sender.tag) else { return }
+        WBAppearance.applyRecent(list[sender.tag])
+        wbToast("背景换好了")
+    }
+
     // MARK: 画面
 
     private func makePictureCard() -> UIView {
@@ -802,10 +1173,11 @@ final class WBAppearanceSettingsViewController: UIViewController,
         stack.addArrangedSubview(modeControl)
         stack.addArrangedSubview(noteLabel(
             "填充铺满：铺满全屏，边上裁掉一点；完整适配：整张都看见，上下或左右留边；"
-            + "原始大小：不放大不缩小，居中显示。"))
+            + "原始大小：不放大不缩小，居中显示。"
+            + "相册图片/视频直接调用原文件，不复制不压缩；相册里删了原文件背景就没了。"))
         stack.addArrangedSubview(buttonRow([
-            makeButton("本地图片", action: #selector(pickImage)),
-            makeButton("本地视频", action: #selector(pickVideo)),
+            makeButton("相册图片", action: #selector(pickImage)),
+            makeButton("相册视频", action: #selector(pickVideo)),
             makeButton("清除背景", action: #selector(clearBg), destructive: true)
         ]))
         linkField(onlineBgField, placeholder: "在线图片/视频链接 https://…")
@@ -885,6 +1257,7 @@ final class WBAppearanceSettingsViewController: UIViewController,
         let picker = UIImagePickerController()
         picker.sourceType = .photoLibrary
         picker.mediaTypes = kind == "video" ? ["public.movie"] : ["public.image"]
+        picker.videoQuality = .typeHigh
         picker.delegate = self
         present(picker, animated: true, completion: nil)
     }
@@ -1062,6 +1435,7 @@ final class WBAppearanceSettingsViewController: UIViewController,
     // MARK: 刷新显示
 
     private func refresh() {
+        rebuildRecentThumbs()
         if WBAppearance.hasBackground {
             let kind = WBAppearance.bgKind == "video" ? "视频" : "图片"
             bgStatus.text = "现在：\(kind)背景（\(WBAppearance.bgSource)）"
@@ -1103,7 +1477,12 @@ final class WBAppearanceSettingsViewController: UIViewController,
         picker.dismiss(animated: true, completion: nil)
         let kind = pickKind
         pickKind = ""
-        if kind == "video", let url = info[.mediaURL] as? URL {
+        if let asset = info[.phAsset] as? PHAsset {
+            // 直调相册原文件，不复制不压缩，立刻换（只换画面，声音保留）
+            WBAppearance.setPhotoBackground(asset: asset, kind: kind)
+            refresh()
+            wbToast(kind == "video" ? "视频背景设好了（相册原文件）" : "图片背景设好了（相册原文件）")
+        } else if kind == "video", let url = info[.mediaURL] as? URL {
             bgStatus.text = "正在设视频背景…"
             WBAppearance.setLocalBackground(from: url, kind: "video") { [weak self] ok in
                 self?.refresh()

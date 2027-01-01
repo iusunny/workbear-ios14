@@ -152,6 +152,8 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         NotificationCenter.default.addObserver(
             self, selector: #selector(legacyResourceRegistered(_:)),
             name: .wbLegacyResourceRegistered, object: nil)
+        lastPictureSignature = WBAppearance.bgPictureSignature
+        lastAudioSignature = WBAppearance.bgAudioSignature
         NotificationCenter.default.addObserver(
             self, selector: #selector(appearanceChanged),
             name: .wbAppearanceChanged, object: nil)
@@ -553,16 +555,23 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         title = n > 0 ? "群聊（\(n + 1)）" : "群聊"
     }
 
-    private var lastBgSignature = ""
+    private var lastPictureSignature = ""
+    private var lastAudioSignature = ""
     @objc private func appearanceChanged() {
-        // 只改字体/字号时不重载背景，免得背景视频从头播
-        let sig = [WBAppearance.bgKind, WBAppearance.bgPath, WBAppearance.bgContentMode,
-                   "\(WBAppearance.bgDim)", "\(WBAppearance.bgMuted)",
-                   "\(WBAppearance.bgClipStart)", "\(WBAppearance.bgClipEnd)",
-                   WBAppearance.bgAudioPath].joined(separator: "|")
-        if sig != lastBgSignature {
-            lastBgSignature = sig
+        // 只改字体/字号/变暗时不重载背景，免得背景视频从头播；
+        // 真换了背景（含同类型换同类型）签名带版本号，一定变，立刻换不用重启
+        let pic = WBAppearance.bgPictureSignature
+        let aud = WBAppearance.bgAudioSignature
+        if pic != lastPictureSignature {
+            lastPictureSignature = pic
+            lastAudioSignature = aud
             bgView.reload()
+        } else {
+            if aud != lastAudioSignature {
+                lastAudioSignature = aud
+                bgView.refreshAudio()
+            }
+            bgView.applyDim(WBAppearance.bgDim)
         }
         tableView.reloadData()
     }
