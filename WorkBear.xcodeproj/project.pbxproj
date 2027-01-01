@@ -106,8 +106,7 @@
 		DD0000000000000000000005 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				BB0000000000000000000023 /* GestureLock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GestureLock.swift; sourceTree = "<group>"; };
-		BB0000000000000000000022 /* WorkBear.app */,
+				BB0000000000000000000022 /* WorkBear.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
