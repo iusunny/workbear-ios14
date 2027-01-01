@@ -21,6 +21,17 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private var hasMoreOlder = true
     private var createTaskOn = false
 
+    /// 选好但还没发的附件：先停在输入框上面预览，老板点「发送」才真发。
+    private struct PendingAttachment {
+        let data: Data
+        let name: String
+        let mime: String
+        let kind: String
+        let preview: UIImage?
+    }
+    private var pendingAttachments: [PendingAttachment] = []
+    private var sendingAttachments = false
+
     private let tableView = UITableView()
     private let inputContainer = UIView()
     private var inputBottomConstraint: NSLayoutConstraint!
@@ -28,6 +39,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private let quoteBar = UIView()
     private let quoteBarLabel = UILabel()
     private let taskToggleButton = UIButton(type: .system)
+    private let pendingScroll = UIScrollView()
     private let textView = UITextView()
     private let placeholderLabel = UILabel()
     private let sendButton = UIButton(type: .system)
@@ -275,6 +287,13 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         taskToggleButton.translatesAutoresizingMaskIntoConstraints = false
         inputContainer.addSubview(taskToggleButton)
 
+        // 待发送附件预览条（选完图/视频/文件先停这里，点发送才发）
+        pendingScroll.isHidden = true
+        pendingScroll.showsHorizontalScrollIndicator = false
+        pendingScroll.backgroundColor = UIColor.white
+        pendingScroll.translatesAutoresizingMaskIntoConstraints = false
+        inputContainer.addSubview(pendingScroll)
+
         let plusButton = UIButton(type: .system)
         plusButton.setImage(UIImage(systemName: "plus.circle"), for: .normal)
         plusButton.tintColor = UIColor.darkGray
@@ -333,6 +352,10 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             taskToggleButton.leadingAnchor.constraint(equalTo: inputContainer.leadingAnchor, constant: 12),
             taskToggleButton.heightAnchor.constraint(equalToConstant: isDM ? 30 : 0),
 
+            pendingScroll.topAnchor.constraint(equalTo: taskToggleButton.bottomAnchor),
+            pendingScroll.leadingAnchor.constraint(equalTo: inputContainer.leadingAnchor),
+            pendingScroll.trailingAnchor.constraint(equalTo: inputContainer.trailingAnchor),
+
             plusButton.leadingAnchor.constraint(equalTo: inputContainer.leadingAnchor, constant: 6),
             plusButton.bottomAnchor.constraint(equalTo: inputContainer.bottomAnchor, constant: -8),
             plusButton.widthAnchor.constraint(equalToConstant: 36),
@@ -355,7 +378,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
 
             textView.leadingAnchor.constraint(equalTo: micButton.trailingAnchor, constant: 6),
             textView.trailingAnchor.constraint(equalTo: sendButton.leadingAnchor, constant: -6),
-            textView.topAnchor.constraint(equalTo: taskToggleButton.bottomAnchor, constant: 6),
+            textView.topAnchor.constraint(equalTo: pendingScroll.bottomAnchor, constant: 6),
             textView.bottomAnchor.constraint(equalTo: inputContainer.bottomAnchor, constant: -8),
             textView.heightAnchor.constraint(equalToConstant: 40),
 
@@ -369,12 +392,17 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         quoteHeightConstraint = quoteBar.heightAnchor.constraint(equalToConstant: 0)
         mentionHeightConstraint.isActive = true
         quoteHeightConstraint.isActive = true
+        pendingFullHeight = pendingScroll.heightAnchor.constraint(equalToConstant: 84)
+        pendingHeightConstraint = pendingScroll.heightAnchor.constraint(equalToConstant: 0)
+        pendingHeightConstraint.isActive = true
     }
 
     private var mentionHeightConstraint: NSLayoutConstraint!
     private var mentionFullHeight: NSLayoutConstraint!
     private var quoteHeightConstraint: NSLayoutConstraint!
     private var quoteFullHeight: NSLayoutConstraint!
+    private var pendingHeightConstraint: NSLayoutConstraint!
+    private var pendingFullHeight: NSLayoutConstraint!
 
     private func setMentionBarVisible(_ visible: Bool) {
         mentionScroll.isHidden = !visible
@@ -796,10 +824,152 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         present(sheet, animated: true, completion: nil)
     }
 
+
+    // MARK: - 待发送附件预览
+
+    /// 选完先排队预览，不上传、不发送。点「发送」才逐个发。
+    private func queueAttachment(data: Data, name: String, mime: String,
+                                 kind: String, preview: UIImage?) {
+        if sendingAttachments {
+            wbToast("正在发送，等发完再选")
+            return
+        }
+        if data.count > ChatViewController.maxUploadBytes {
+            wbAlert("文件太大了",
+                    "这个文件 \(WBFormat.size(Int64(data.count)))，App 里直接发只支持 25MB 以内。\n大文件让员工走各自直链发过来，或者先压缩一下。")
+            return
+        }
+        pendingAttachments.append(PendingAttachment(
+            data: data, name: name, mime: mime, kind: kind, preview: preview))
+        rebuildPendingBar()
+        wbToast("选好了，点发送才发")
+        textView.becomeFirstResponder()
+    }
+
+    private func rebuildPendingBar() {
+        pendingScroll.subviews.forEach { $0.removeFromSuperview() }
+        let visible = !pendingAttachments.isEmpty
+        pendingScroll.isHidden = !visible
+        pendingHeightConstraint.isActive = !visible
+        pendingFullHeight.isActive = visible
+        var x: CGFloat = 10
+        for (index, item) in pendingAttachments.enumerated() {
+            let card = UIView(frame: CGRect(x: x, y: 6, width: 76, height: 72))
+            let imageView = UIImageView(frame: CGRect(x: 6, y: 0, width: 64, height: 52))
+            imageView.contentMode = .scaleAspectFill
+            imageView.clipsToBounds = true
+            imageView.layer.cornerRadius = 8
+            imageView.backgroundColor = UIColor(white: 0.88, alpha: 1)
+            if let preview = item.preview {
+                imageView.image = preview
+            } else {
+                let symbol = item.kind == "video" ? "video.fill"
+                    : (item.kind == "voice" ? "waveform" : "doc.fill")
+                imageView.image = UIImage(systemName: symbol)
+                imageView.tintColor = UIColor.gray
+                imageView.contentMode = .center
+            }
+            card.addSubview(imageView)
+            if item.kind == "video" {
+                let play = UILabel(frame: imageView.frame)
+                play.text = "▶"
+                play.textAlignment = .center
+                play.textColor = .white
+                play.font = UIFont.boldSystemFont(ofSize: 22)
+                play.layer.shadowColor = UIColor.black.cgColor
+                play.layer.shadowOpacity = 0.7
+                play.layer.shadowRadius = 3
+                play.layer.shadowOffset = .zero
+                card.addSubview(play)
+            }
+            let nameLabel = UILabel(frame: CGRect(x: 0, y: 54, width: 76, height: 16))
+            nameLabel.text = item.name
+            nameLabel.font = UIFont.systemFont(ofSize: 10)
+            nameLabel.textColor = UIColor.darkGray
+            nameLabel.textAlignment = .center
+            nameLabel.lineBreakMode = .byTruncatingMiddle
+            card.addSubview(nameLabel)
+            let deleteButton = UIButton(type: .system)
+            deleteButton.frame = CGRect(x: 52, y: -2, width: 26, height: 26)
+            deleteButton.setImage(UIImage(systemName: "xmark.circle.fill"), for: .normal)
+            deleteButton.tintColor = UIColor.darkGray
+            deleteButton.tag = index
+            deleteButton.addTarget(self, action: #selector(deletePending(_:)),
+                                   for: .touchUpInside)
+            card.addSubview(deleteButton)
+            pendingScroll.addSubview(card)
+            x += 84
+        }
+        pendingScroll.contentSize = CGSize(width: max(x, pendingScroll.bounds.width),
+                                           height: 84)
+        view.layoutIfNeeded()
+        if visible {
+            scrollToBottom(animated: false)
+        }
+    }
+
+    @objc private func deletePending(_ sender: UIButton) {
+        guard !sendingAttachments,
+              pendingAttachments.indices.contains(sender.tag) else { return }
+        pendingAttachments.remove(at: sender.tag)
+        rebuildPendingBar()
+    }
+
+    private func videoThumbnail(url: URL) -> UIImage? {
+        let asset = AVAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 256, height: 256)
+        let time = CMTime(seconds: 0.1, preferredTimescale: 600)
+        guard let cg = try? generator.copyCGImage(at: time, actualTime: nil) else {
+            return nil
+        }
+        return UIImage(cgImage: cg)
+    }
+
+    /// 点发送后逐个发待发送附件；哪个失败就停在哪个，剩下的还留在预览条里。
+    private func sendPendingAttachments(caption: String) {
+        guard let item = pendingAttachments.first else {
+            sendingAttachments = false
+            sendButton.isEnabled = true
+            sendButton.setTitle("发送", for: .normal)
+            textView.text = ""
+            textViewDidChange(textView)
+            view.endEditing(true)
+            wbToast("发好了")
+            return
+        }
+        sendingAttachments = true
+        sendButton.isEnabled = false
+        sendButton.setTitle("发送中", for: .normal)
+        uploadAndSend(data: item.data, name: item.name, mime: item.mime,
+                      kind: item.kind,
+                      messageText: caption.isEmpty ? nil : caption) { [weak self] ok in
+            guard let self = self else { return }
+            if ok {
+                if !self.pendingAttachments.isEmpty {
+                    self.pendingAttachments.removeFirst()
+                }
+                self.rebuildPendingBar()
+                self.sendPendingAttachments(caption: "")
+            } else {
+                self.sendingAttachments = false
+                self.sendButton.isEnabled = true
+                self.sendButton.setTitle("发送", for: .normal)
+            }
+        }
+    }
+
     // MARK: - 发文字
 
     @objc private func sendTapped() {
         let text = (textView.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // 有待发送附件时，文字当第一条附件的说明一起发；没附件才走纯文字
+        if !pendingAttachments.isEmpty {
+            guard !sendingAttachments else { return }
+            sendPendingAttachments(caption: text)
+            return
+        }
         guard !text.isEmpty else { return }
         sendButton.isEnabled = false
         APIClient.shared.sendMessage(
@@ -863,14 +1033,16 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         if mediaType == "public.movie", let url = info[.mediaURL] as? URL {
             let name = url.lastPathComponent
             if let data = try? Data(contentsOf: url) {
-                uploadAndSend(data: data, name: name, mime: "video/mp4", kind: "video")
+                queueAttachment(data: data, name: name, mime: "video/mp4",
+                                kind: "video", preview: videoThumbnail(url: url))
             } else {
                 wbAlert("读不到这个视频", "换一个试试")
             }
         } else if let image = info[.originalImage] as? UIImage,
                   let data = image.jpegData(compressionQuality: 0.85) {
             let name = "IMG_\(Int(Date().timeIntervalSince1970)).jpg"
-            uploadAndSend(data: data, name: name, mime: "image/jpeg", kind: "image")
+            queueAttachment(data: data, name: name, mime: "image/jpeg",
+                            kind: "image", preview: image)
         }
     }
 
@@ -908,14 +1080,20 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         case "zip": kind = "file"; mime = "application/zip"
         default: kind = "file"; mime = "application/octet-stream"
         }
-        uploadAndSend(data: data, name: url.lastPathComponent, mime: mime, kind: kind)
+        let preview: UIImage? = kind == "image" ? UIImage(data: data)
+            : (kind == "video" ? videoThumbnail(url: url) : nil)
+        queueAttachment(data: data, name: url.lastPathComponent, mime: mime,
+                        kind: kind, preview: preview)
     }
 
     /// 先 /upload 拿 url，再建资源，再发带 resource_id 的消息
-    private func uploadAndSend(data: Data, name: String, mime: String, kind: String) {
+    private func uploadAndSend(data: Data, name: String, mime: String, kind: String,
+                               messageText: String? = nil,
+                               completion: ((Bool) -> Void)? = nil) {
         if data.count > ChatViewController.maxUploadBytes {
             wbAlert("文件太大了",
                     "这个文件 \(WBFormat.size(Int64(data.count)))，App 里直接发只支持 25MB 以内。\n大文件让员工走各自直链发过来，或者先压缩一下。")
+            completion?(false)
             return
         }
         wbToast("正在上传 \(name)…")
@@ -925,6 +1103,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                 switch result {
                 case .failure(let e):
                     self.wbAlert("上传失败", e.message)
+                    completion?(false)
                 case .success(let url):
                     APIClient.shared.createResource(
                         name: name, kind: kind, url: url,
@@ -934,9 +1113,10 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                             switch resResult {
                             case .failure(let e):
                                 self.wbAlert("建资源失败", e.message)
+                                completion?(false)
                             case .success(let resource):
                                 APIClient.shared.sendMessage(
-                                    channel: self.channel, text: name, kind: kind,
+                                    channel: self.channel, text: messageText ?? name, kind: kind,
                                     resourceId: resource.id,
                                     quoteId: self.quoteMessage?.id,
                                     createTask: self.isDM && self.createTaskOn) { [weak self] sendResult in
@@ -946,9 +1126,11 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                                         case .success:
                                             self.cancelQuote()
                                             if self.createTaskOn { self.toggleCreateTask() }
-                                            self.wbToast("发好了")
+                                            if completion == nil { self.wbToast("发好了") }
+                                            completion?(true)
                                         case .failure(let e):
                                             self.wbAlert("消息没发出去", e.message)
+                                            completion?(false)
                                         }
                                     }
                                 }
