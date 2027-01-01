@@ -608,6 +608,7 @@ final class BoardDetailViewController: UIViewController {
         var meta = "状态：\(task.statusText)\n派给：\(task.assignee.isEmpty ? "没指定" : task.assignee)"
         if task.createdTs > 0 { meta += "\n建于：" + WBFormat.time(task.createdTs) }
         if task.updatedTs > 0 { meta += "\n更新：" + WBFormat.time(task.updatedTs) }
+        if !task.source.isEmpty { meta += "\n来源：" + task.source }
         metaLabel.text = meta
         metaLabel.font = UIFont.systemFont(ofSize: 15)
         metaLabel.textColor = UIColor.darkGray
