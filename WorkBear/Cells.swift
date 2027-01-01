@@ -1,5 +1,64 @@
 import UIKit
 
+// MARK: - 消息正文（双击选字、长按出菜单）
+
+/// 正文还是可选中 UITextView：双击出两头拉的选区拖选复制，网址照样能点。
+/// 但系统自带的长按选字必须关掉，不然长按文字只会选字、菜单出不来
+/// （上一版就是这样没的）。长按改走自己的手势，转发给聊天页弹
+/// 收藏/引用/复制文字/撤回菜单，跟长按气泡其他地方一模一样。
+final class MessageTextView: UITextView {
+    var onLongPress: (() -> Void)?
+
+    private let menuLongPress = UILongPressGestureRecognizer()
+
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        setupMenuLongPress()
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame, textContainer: nil)
+        setupMenuLongPress()
+    }
+
+    private func setupMenuLongPress() {
+        menuLongPress.addTarget(self, action: #selector(menuLongPressed(_:)))
+        // 比系统长按选字早一点触发，先把菜单弹出来
+        menuLongPress.minimumPressDuration = 0.4
+        menuLongPress.name = "wbMenuLongPress"
+        addGestureRecognizer(menuLongPress)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        disableNativeLongPress()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        disableNativeLongPress()
+    }
+
+    /// 关掉系统长按选字手势，只留自己的长按菜单手势；
+    /// 双击选字和拖两头手柄的手势不动。
+    private func disableNativeLongPress() {
+        for recognizer in gestureRecognizers ?? []
+        where recognizer is UILongPressGestureRecognizer && recognizer !== menuLongPress {
+            recognizer.isEnabled = false
+        }
+    }
+
+    @objc private func menuLongPressed(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        // 万一系统选字已经抢先选中了，先清掉再弹菜单，别两个一起出
+        selectedTextRange = nil
+        UIMenuController.shared.hideMenu()
+        onLongPress?()
+    }
+}
+
 // MARK: - 聊天消息格子（手动排版，高度自己算）
 
 final class MessageCell: UITableViewCell, UITextViewDelegate {
@@ -10,13 +69,14 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
     var onTapVoice: (() -> Void)?
     var onTapLink: ((URL) -> Void)?
     var onTapQuote: (() -> Void)?
+    var onLongPress: (() -> Void)?
 
     private let avatarView = UIImageView()
     private let nameLabel = UILabel()
     private let timeLabel = UILabel()
     private let bubbleView = UIView()
     private let quoteLabel = UILabel()
-    private let textLabel2 = UITextView()
+    private let textLabel2 = MessageTextView()
     private let resourceContainer = UIView()
     private let mediaImageView = UIImageView()
     private let playIconView = UIImageView()
@@ -66,7 +126,9 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
             UITapGestureRecognizer(target: self, action: #selector(quoteTapped)))
         bubbleView.addSubview(quoteLabel)
 
-        // 正文可双击选字：双击出两头拉的选区，拖好点拷贝；网址照样能点
+        // 正文可双击选字：双击出两头拉的选区，拖好点拷贝；网址照样能点。
+        // 长按正文出收藏/引用菜单（MessageTextView 里关了系统长按选字）
+        textLabel2.onLongPress = { [weak self] in self?.onLongPress?() }
         textLabel2.font = UIFont.systemFont(ofSize: 16)
         textLabel2.isEditable = false
         textLabel2.isSelectable = true
@@ -161,6 +223,7 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
         onTapVoice = nil
         onTapLink = nil
         onTapQuote = nil
+        onLongPress = nil
         bodyLinks = []
         textLabel2.attributedText = nil
         textLabel2.selectedTextRange = nil

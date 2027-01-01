@@ -824,6 +824,13 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         cell.onTapLink = { url in
             UIApplication.shared.open(url, options: [:], completionHandler: nil)
         }
+        // 长按正文文字也出菜单（正文自己的长按手势转发过来）；
+        // 按 id 查当前消息，免得消息更新后菜单还拿旧的
+        cell.onLongPress = { [weak self] in
+            guard let self = self,
+                  let current = self.messages.first(where: { $0.id == msg.id }) else { return }
+            self.showMessageMenu(current, sourcePoint: nil)
+        }
         return cell
     }
 
@@ -912,7 +919,10 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         }
     }
 
-    // 长按在文字上是选字，不弹菜单；长按气泡其他地方才出收藏/引用菜单
+    // 长按菜单两条路，弹的是同一个菜单，别重复弹：
+    // 长按气泡/头像/资源走 tableView 这个手势；长按正文文字走正文
+    // 自己的手势转发（cell.onLongPress），所以这里把正文的触摸让出去。
+    // 双击正文才是选字（两头拉），跟长按菜单不冲突。
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldReceive touch: UITouch) -> Bool {
         if gestureRecognizer is UILongPressGestureRecognizer,
@@ -926,7 +936,12 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         guard gesture.state == .began else { return }
         let point = gesture.location(in: tableView)
         guard let indexPath = tableView.indexPathForRow(at: point) else { return }
-        let msg = messages[indexPath.row]
+        showMessageMenu(messages[indexPath.row], sourcePoint: point)
+    }
+
+    /// 长按消息菜单：收藏/引用回复/复制文字/撤回
+    private func showMessageMenu(_ msg: Message, sourcePoint: CGPoint?) {
+        guard presentedViewController == nil else { return }
 
         let sheet = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
         // 任何消息都能收藏（文字/图片/视频/文件/语音都行），边栏底部「收藏」里看
@@ -972,7 +987,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
         if let pop = sheet.popoverPresentationController {
             pop.sourceView = tableView
-            pop.sourceRect = CGRect(origin: point, size: CGSize(width: 1, height: 1))
+            let origin = sourcePoint
+                ?? CGPoint(x: tableView.bounds.midX, y: tableView.bounds.midY)
+            pop.sourceRect = CGRect(origin: origin, size: CGSize(width: 1, height: 1))
         }
         present(sheet, animated: true, completion: nil)
     }
