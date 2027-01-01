@@ -266,6 +266,88 @@ enum WBAppearance {
         get { d.double(forKey: "wb.bgClipEnd") }
         set { d.set(newValue, forKey: "wb.bgClipEnd"); notify() }
     }
+    /// 内置好看字体（系统自带，不用下载）
+    static let fontChoices: [(label: String, name: String)] = [
+        ("默认黑体", ""),
+        ("苹方", "PingFangSC-Regular"),
+        ("华文黑体", "STHeitiSC-Medium"),
+        ("华文宋体", "STSongti-SC-Regular"),
+        ("华文楷体", "STKaiti-SC-Regular"),
+        ("华文圆体", "STYuanti-SC-Regular"),
+        ("华文仿宋", "STFangsong"),
+    ]
+    static var fontName: String {
+        get { d.string(forKey: "wb.fontName") ?? "" }
+        set { d.set(newValue, forKey: "wb.fontName"); notify() }
+    }
+    static func font(size: CGFloat, bold: Bool = false) -> UIFont {
+        if !fontName.isEmpty, let f = UIFont(name: fontName, size: size) { return f }
+        return bold ? UIFont.boldSystemFont(ofSize: size) : UIFont.systemFont(ofSize: size)
+    }
+    /// 背景声音单独选：和画面分开，自由组合（画面A + 声音B）
+    static var bgAudioPath: String {
+        get { d.string(forKey: "wb.bgAudioPath") ?? "" }
+        set { d.set(newValue, forKey: "wb.bgAudioPath") }
+    }
+    static var bgAudioSource: String {
+        get { d.string(forKey: "wb.bgAudioSource") ?? "" }
+        set { d.set(newValue, forKey: "wb.bgAudioSource") }
+    }
+    static var hasSeparateAudio: Bool {
+        !bgAudioPath.isEmpty && FileManager.default.fileExists(atPath: bgAudioPath)
+    }
+    static func clearSeparateAudio() {
+        if !bgAudioPath.isEmpty { try? FileManager.default.removeItem(atPath: bgAudioPath) }
+        bgAudioPath = ""; bgAudioSource = ""; notify()
+    }
+    static func setLocalAudio(from url: URL, completion: @escaping (Bool) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ext = url.pathExtension.isEmpty ? "m4a" : url.pathExtension
+            let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let dest = dir.appendingPathComponent("chat-background-audio.\(ext)")
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.copyItem(at: url, to: dest)
+                DispatchQueue.main.async {
+                    bgAudioPath = dest.path; bgAudioSource = "本地文件"
+                    bgMuted = false; notify(); completion(true)
+                }
+            } catch { DispatchQueue.main.async { completion(false) } }
+        }
+    }
+    static func setOnlineAudio(urlString: String,
+                               completion: @escaping (Bool, String) -> Void) {
+        guard let url = URL(string: urlString), url.host != nil else {
+            completion(false, "链接格式不对"); return
+        }
+        let ext = url.pathExtension.lowercased()
+        guard ["mp3","m4a","aac","wav","mp4","mov"].contains(ext) else {
+            completion(false, "声音链接要以 .mp3/.m4a/.mp4 结尾"); return
+        }
+        URLSession.shared.downloadTask(with: url) { tmp, _, error in
+            guard let tmp = tmp, error == nil else {
+                DispatchQueue.main.async { completion(false, "声音下载失败，链接可能过期了") }
+                return
+            }
+            let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let dest = dir.appendingPathComponent("chat-background-audio.\(ext)")
+            do {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.moveItem(at: tmp, to: dest)
+                DispatchQueue.main.async {
+                    bgAudioPath = dest.path; bgAudioSource = urlString
+                    bgMuted = false; notify()
+                    completion(true, "背景声音设好了，和画面分开播")
+                }
+            } catch { DispatchQueue.main.async { completion(false, "存声音失败") } }
+        }.resume()
+    }
     static var hasBackground: Bool {
         !bgKind.isEmpty && !bgPath.isEmpty
             && FileManager.default.fileExists(atPath: bgPath)
@@ -357,6 +439,7 @@ final class WBChatBackgroundView: UIView {
     private var playerLayer: AVPlayerLayer?
     private var endObserver: NSObjectProtocol?
     private var timeObserver: Any?
+    private var audioPlayer: AVAudioPlayer?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -380,6 +463,7 @@ final class WBChatBackgroundView: UIView {
 
     func reload() {
         stopVideo()
+        startSeparateAudioIfNeeded()
         dimView.backgroundColor = UIColor.black.withAlphaComponent(
             WBAppearance.hasBackground ? WBAppearance.bgDim : 0)
         guard WBAppearance.hasBackground else {
@@ -392,7 +476,8 @@ final class WBChatBackgroundView: UIView {
             imageView.image = nil
             let item = AVPlayerItem(url: URL(fileURLWithPath: WBAppearance.bgPath))
             let p = AVPlayer(playerItem: item)
-            p.isMuted = WBAppearance.bgMuted
+            // 有单独声音时画面视频静音，声音走单独那条，自由组合不打架
+            p.isMuted = WBAppearance.bgMuted || WBAppearance.hasSeparateAudio
             if !WBAppearance.bgMuted {
                 try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
                 try? AVAudioSession.sharedInstance().setActive(true)
@@ -431,6 +516,19 @@ final class WBChatBackgroundView: UIView {
                     toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             self?.player?.play()
         }
+    }
+
+    private func startSeparateAudioIfNeeded() {
+        audioPlayer?.stop()
+        audioPlayer = nil
+        guard WBAppearance.hasSeparateAudio, !WBAppearance.bgMuted else { return }
+        try? AVAudioSession.sharedInstance().setCategory(
+            .playback, mode: .default, options: [.mixWithOthers])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        audioPlayer = try? AVAudioPlayer(
+            contentsOf: URL(fileURLWithPath: WBAppearance.bgAudioPath))
+        audioPlayer?.numberOfLoops = -1
+        audioPlayer?.play()
     }
 
     private func stopVideo() {
