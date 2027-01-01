@@ -686,6 +686,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                             self?.scrollToBottom(animated: false)
                         }
                     }
+                    self.refreshReadStatus()
                     self.startPolling()
                 case .failure(let e):
                     self.tableView.alpha = 1
@@ -718,6 +719,8 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                                 self.forceScrollToBottomOnNextMessage = false
                                 self.scrollToBottom(animated: true)
                             }
+                            // 员工回复=已读，立刻刷已读别等 12 秒定时器
+                            if employeeReplied { self.refreshReadStatus() }
                         }
                     }
                     self.startPolling()
@@ -1570,7 +1573,8 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
 
     // MARK: - 右上角三点菜单：聊天背景 / 字号
 
-    @objc private func moreTapped() {
+    // 群聊页嵌在容器里，右上角三点在容器上，容器转调这里
+    @objc func moreTapped() {
         let sheet = UIAlertController(
             title: "聊天外观",
             message: WBAppearance.hasBackground

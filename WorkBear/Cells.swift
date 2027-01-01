@@ -347,12 +347,23 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
         nameLabel.textColor = WBAppearance.hasBackground ? .white : UIColor.darkGray
         timeLabel.textColor = WBAppearance.hasBackground ? UIColor.white.withAlphaComponent(0.9) : UIColor.gray
         readLabel.textColor = WBAppearance.hasBackground ? UIColor.white.withAlphaComponent(0.9) : UIColor.gray
-        if message.isMine && !message.recalled {
+        // 已读功能 2027-01-01 18:22 上线，历史不回填：旧消息没回执
+        // 不显示「未读」冤枉人（小豆都回复了还未读就是这么来的）；
+        // 新消息没人看才显示未读，看了显示已读名单（太长截断）。
+        if message.isMine && !message.recalled && !message.readBy.isEmpty {
             readLabel.isHidden = false
-            readLabel.text = message.readBy.isEmpty ? "未读"
-                : "已读 " + message.readBy.joined(separator: "、")
+            let names = message.readBy
+            readLabel.text = names.count <= 3
+                ? "已读 " + names.joined(separator: "、")
+                : "已读 " + names.prefix(3).joined(separator: "、")
+                    + " 等\(names.count)人"
+        } else if message.isMine && !message.recalled
+                    && message.ts >= 1798798920 {
+            readLabel.isHidden = false
+            readLabel.text = "未读"
         } else {
             readLabel.isHidden = true
+            readLabel.text = nil
         }
         if !message.transcript.isEmpty {
             transcriptLabel.isHidden = false
@@ -596,7 +607,10 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
         if m.transcriptH > 0 { h += m.transcriptH }
         h += 10 // 下边距
         m.bubbleH = h
-        m.totalH = 6 + m.headerH + 2 + m.bubbleH + 8 + (message.isMine && !message.recalled ? 14 : 0)
+        // 已读行只给新消息/有回执的留高度，旧消息不留空行
+        let showsRead = message.isMine && !message.recalled
+            && (!message.readBy.isEmpty || message.ts >= 1798798920)
+        m.totalH = 6 + m.headerH + 2 + m.bubbleH + 8 + (showsRead ? 14 : 0)
         return m
     }
 

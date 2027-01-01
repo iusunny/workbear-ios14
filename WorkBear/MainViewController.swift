@@ -23,13 +23,24 @@ final class MainViewController: UIViewController {
         view.addSubview(groupChat.view)
         groupChat.view.wbPin(to: view)
         groupChat.didMove(toParent: self)
-        // 把群聊的导航按钮搬到容器上（子 VC 的 navigationItem 不显示）
+        // 把群聊的导航按钮搬到容器上（子 VC 的 navigationItem 不显示）。
+        // 2027-01-01 老板截图：标题没人数、右上角只有搜索没三点——就是因为
+        // 人数和三点菜单都加在子 VC 上，被容器盖住了。容器这边必须同步：
+        // 标题带人数，右上角搜索 + 三点（背景/字体/字号入口）。
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             image: UIImage(systemName: "line.horizontal.3"),
             style: .plain, target: self, action: #selector(menuTapped))
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
+        let searchItem = UIBarButtonItem(
             image: UIImage(systemName: "magnifyingglass"),
             style: .plain, target: self, action: #selector(searchTapped))
+        let moreItem = UIBarButtonItem(
+            image: UIImage(systemName: "ellipsis"),
+            style: .plain, target: self, action: #selector(moreTapped))
+        navigationItem.rightBarButtonItems = [moreItem, searchItem]
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(employeesUpdated),
+            name: .wbEmployeesUpdated, object: nil)
+        updateTitleCount()
 
         dimView.backgroundColor = UIColor.black.withAlphaComponent(0.35)
         dimView.alpha = 0
@@ -139,6 +150,22 @@ final class MainViewController: UIViewController {
             if !open { self.dimView.isHidden = true }
         }
     }
+
+    /// 群聊标题带人数：员工 + 老板自己，名单变了跟着变
+    private func updateTitleCount() {
+        let n = EmployeeStore.shared.employees.count
+        title = n > 0 ? "群聊（\(n + 1)）" : "群聊"
+    }
+
+    @objc private func employeesUpdated() { updateTitleCount() }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        updateTitleCount()
+    }
+
+    /// 右上角三点：转给群聊页的外观菜单（背景/字体/字号）
+    @objc private func moreTapped() { groupChat.moreTapped() }
 
     @objc private func searchTapped() {
         // 群聊里搜只搜群聊；点词条回到群聊定位到那条
