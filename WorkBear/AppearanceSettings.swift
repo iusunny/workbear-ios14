@@ -9,9 +9,17 @@ import Network
 // 在线链接/航拍轮播）、仅 WiFi 开关、当前航拍+换一段、声音、片段、
 // 背景变暗、填充方式、字体、字号、纯色背景。
 //
-// 航拍清单运行时向 Apple 的 entries.json 拉（tvOS 11 清单，1080p H.264，
-// 手机上播得动、流量也比 4K 省），拉到的清单存本地，下次直接用。
-// 拉不到就用内置兜底几段，都是 Apple 官方视频地址，不至于黑屏。
+// 航拍清单运行时向 Apple 的 entries.json 拉（tvOS 11 清单），拉到的清单
+// 存本地，下次直接用。拉不到就用内置兜底几段，都是 Apple 官方视频地址，
+// 不至于黑屏。
+//
+// 2027-01-01 老板实测只有 Hong Kong 能播：清单里每段有多个版本，
+// url-1080-H264 是最老的一版，文件在 sylvan.apple.com/Videos/ 老目录，
+// Apple 已删掉大半，只剩 Hong Kong 那种老式 6Mbps 文件还活着，所以
+// 轮播时其余段全失败跳过、只有 Hong Kong 播得出来。改成优先挑
+// url-1080-SDR（1080p HEVC，文件在 /Aerials/2x/Videos/ 现行目录，
+// iPhone 12 Pro 硬解没问题），老 H264 只作最后兜底。缓存清单换新钥匙，
+// 手机里存的旧清单直接作废、重新拉。
 
 extension Notification.Name {
     static let wbAerialChanged = Notification.Name("wb.aerialChanged")
@@ -24,31 +32,117 @@ enum WBAerial {
     }
 
     private static let d = UserDefaults.standard
-    private static let entriesURL = "https://sylvan.apple.com/Aerials/2x/entries.json"
+    /// 全量清单来源，有多少拉多少、合并去重（2027-01-01 老板定）：
+    /// 最新 tvOS / macOS 清单（tar 包里 entries.json，段数最多）、
+    /// tvOS13 清单、tvOS11 entries.json、tvOS10 老清单。
+    /// 哪个拉到算哪个，全拉到合并后一百多段。
+    private static let manifestURLs = [
+        "https://sylvan.apple.com/itunes-assets/Aerials126/v4/c0/45/d9/c045d9d0-9606-1535-62fe-189edb4f79eb/resources-atv-23J-2.tar",
+        "https://sylvan.apple.com/itunes-assets/Aerials126/v4/82/2e/34/822e344c-f5d2-878c-3d56-508d5b09ed61/resources-27-0-1.tar",
+        "https://sylvan.apple.com/Aerials/resources-13.tar",
+        "https://sylvan.apple.com/Aerials/2x/entries.json",
+        "http://a1.phobos.apple.com/us/r1000/000/Features/atv/AutumnResources/videos/entries.json",
+    ]
 
-    /// 内置兜底：清单拉不到时先播这几段（Apple 官方地址）
+    /// 内置兜底：tvOS 15 全量 89 段（1080p HEVC 现行目录），
+    /// 清单全拉不到时也有 89 段轮播，不黑屏
     static let fallback: [Item] = [
-        Item(name: "冰岛海岸",
-             url: "https://sylvan.apple.com/Videos/SE_A016_C009_SDR_20190717_SDR_2K_AVC.mov"),
-        Item(name: "南加州到下加利福尼亚",
-             url: "https://sylvan.apple.com/Videos/comp_A114_C001_0305OT_v10_SDR_FINAL_22062018_SDR_2K_AVC.mov"),
-        Item(name: "格陵兰",
-             url: "https://sylvan.apple.com/Videos/comp_GL_G004_C010_v03_6Mbps.mov"),
-        Item(name: "韩国和日本夜景",
-             url: "https://sylvan.apple.com/Videos/comp_GMT026_363A_103NC_E1027_KOREA_JAPAN_NIGHT_v17_SDR_FINAL_25062018_SDR_2K_AVC.mov"),
-        Item(name: "洛杉矶",
-             url: "https://sylvan.apple.com/Videos/comp_LA_A006_C008_t9_6M_HB_tag0.mov"),
-        Item(name: "洛杉矶夜景",
-             url: "https://sylvan.apple.com/Videos/comp_LA_A009_C009_PSNK_v02_SDR_PS_FINAL_20180709_SDR_2K_AVC.mov"),
-        Item(name: "洛杉矶上空",
-             url: "https://sylvan.apple.com/Videos/comp_LA_A008_C004_ALT_v33_6Mbps.mov"),
-        Item(name: "洛杉矶海岸",
-             url: "https://sylvan.apple.com/Videos/comp_LA_A006_C004_v01_SDR_FINAL_PS_20180730_SDR_2K_AVC.mov"),
+        Item(name: "Seals", url: "https://sylvan.apple.com/Aerials/2x/Videos/SE_A016_C009_SDR_20190717_SDR_2K_HEVC.mov"),
+        Item(name: "Southern California to Baja", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A114_C001_0305OT_v10_SDR_FINAL_22062018_SDR_2K_HEVC.mov"),
+        Item(name: "Greenland", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_GL_G002_C002_PSNK_v03_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "Korea and Japan Night", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_GMT026_363A_103NC_E1027_KOREA_JAPAN_NIGHT_v18_SDR_PS_20180907_SDR_2K_HEVC.mov"),
+        Item(name: "Palau Jellies", url: "https://sylvan.apple.com/Aerials/2x/Videos/PA_A001_C007_SDR_20190717_SDR_2K_HEVC.mov"),
+        Item(name: "Los Angeles", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_LA_A008_C004_ALTB_ED_FROM_FLAME_RETIME_v46_SDR_PS_20180917_SDR_2K_HEVC.mov"),
+        Item(name: "London", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_L007_C007_PS_v01_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "Africa Night", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_GMT312_162NC_139M_1041_AFRICA_NIGHT_v14_SDR_FINAL_20180706_SDR_2K_HEVC.mov"),
+        Item(name: "China", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_CH_C002_C005_PSNK_v05_SDR_PS_FINAL_20180709_SDR_2K_HEVC.mov"),
+        Item(name: "Greenland", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_GL_G004_C010_PSNK_v04_SDR_PS_FINAL_20180709_SDR_2K_HEVC.mov"),
+        Item(name: "Palau Coral", url: "https://sylvan.apple.com/Aerials/2x/Videos/PA_A004_C003_SDR_20190719_SDR_2K_HEVC.mov"),
+        Item(name: "Los Angeles", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_LA_A005_C009_PSNK_ALT_v09_SDR_PS_201809134_SDR_2K_HEVC.mov"),
+        Item(name: "Sahara and Italy", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A009_C001_010181A_v09_SDR_PS_FINAL_20180725_SDR_2K_HEVC.mov"),
+        Item(name: "Los Angeles", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_LA_A011_C003_DGRN_LNFIX_STAB_v57_SDR_PS_20181002_SDR_2K_HEVC.mov"),
+        Item(name: "Kelp", url: "https://sylvan.apple.com/Aerials/2x/Videos/KP_A010_C002_SDR_20190717_SDR_2K_HEVC.mov"),
+        Item(name: "New York", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_N013_C004_PS_v01_SDR_PS_20180925_F1970F7193_SDR_2K_HEVC.mov"),
+        Item(name: "Italy to Asia", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_GMT329_113NC_396B_1105_ITALY_v03_SDR_FINAL_20180706_SDR_2K_HEVC.mov"),
+        Item(name: "Los Angeles", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_LA_A006_C004_v01_SDR_FINAL_PS_20180730_SDR_2K_HEVC.mov"),
+        Item(name: "Caribbean", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A105_C002_v06_SDR_FINAL_25062018_SDR_2K_HEVC.mov"),
+        Item(name: "San Francisco", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A013_C012_0122D6_CC_v01_SDR_PS_FINAL_20180709_SDR_2K_HEVC.mov"),
+        Item(name: "Barracuda", url: "https://sylvan.apple.com/Aerials/2x/Videos/BO_A018_C029_SDR_20190812_SDR_2K_HEVC.mov"),
+        Item(name: "China", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_CH_C007_C004_PSNK_v02_SDR_PS_FINAL_20180709_SDR_2K_HEVC.mov"),
+        Item(name: "North America Aurora", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_GMT314_139M_170NC_NORTH_AMERICA_AURORA__COMP_v22_SDR_20181206_v12CC_SDR_2K_HEVC.mov"),
+        Item(name: "Los Angeles", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_LA_A006_C008_PSNK_ALL_LOGOS_v10_SDR_PS_FINAL_20180801_SDR_2K_HEVC.mov"),
+        Item(name: "Dubai", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_DB_D011_C010_PSNK_DENOISE_v19_SDR_PS_20180914_SDR_2K_HEVC.mov"),
+        Item(name: "West Africa to the Alps", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A001_C004_1207W5_v23_SDR_FINAL_20180706_SDR_2K_HEVC.mov"),
+        Item(name: "Iran and Afghanistan", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A083_C002_1130KZ_v04_SDR_PS_FINAL_20180725_SDR_2K_HEVC.mov"),
+        Item(name: "Palau Jellies", url: "https://sylvan.apple.com/Aerials/2x/Videos/PA_A002_C009_SDR_20190730_ALT01_SDR_2K_HEVC.mov"),
+        Item(name: "Caribbean Day", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_GMT308_139K_142NC_CARIBBEAN_DAY_v09_SDR_FINAL_22062018_SDR_2K_HEVC.mov"),
+        Item(name: "Hawaii", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_H012_C009_PS_v01_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "Greenland", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_GL_G010_C006_PSNK_NOSUN_v12_SDR_PS_FINAL_20180709_SDR_2K_HEVC.mov"),
+        Item(name: "California to Vegas", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_GMT306_139NC_139J_3066_CALI_TO_VEGAS_v08_SDR_PS_20180824_SDR_2K_HEVC.mov"),
+        Item(name: "New York", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_N008_C009_PS_v01_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "Los Angeles", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_LA_A009_C009_PSNK_v02_SDR_PS_FINAL_20180709_SDR_2K_HEVC.mov"),
+        Item(name: "London", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_L012_c002_PS_v01_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "Hawaii", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_H004_C009_PS_v01_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "Caribbean", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A108_C001_v09_SDR_FINAL_22062018_SDR_2K_HEVC.mov"),
+        Item(name: "Ireland to Asia", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_GMT329_117NC_401C_1037_IRELAND_TO_ASIA_v48_SDR_PS_FINAL_20180725_F0F6300_SDR_2K_HEVC.mov"),
+        Item(name: "Dubai", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_DB_D008_C010_PSNK_v21_SDR_PS_20180914_F0F16157_SDR_2K_HEVC.mov"),
+        Item(name: "China", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_C003_C003_PS_v01_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "Palau Jellies", url: "https://sylvan.apple.com/Aerials/2x/Videos/PA_A010_C007_SDR_20190717_SDR_2K_HEVC.mov"),
+        Item(name: "Hong Kong", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_HK_B005_C011_PSNK_v16_SDR_PS_20180914_SDR_2K_HEVC.mov"),
+        Item(name: "Hawaii", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_H005_C012_PS_v01_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "China", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_GMT329_113NC_396B_1105_CHINA_v04_SDR_FINAL_20180706_F900F2700_SDR_2K_HEVC.mov"),
+        Item(name: "San Francisco", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A015_C018_0128ZS_v03_SDR_PS_FINAL_20180709__SDR_2K_HEVC.mov"),
+        Item(name: "Nile Delta", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A050_C004_1027V8_v16_SDR_FINAL_20180706_SDR_2K_HEVC.mov"),
+        Item(name: "Dubai", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_DB_D002_C003_PSNK_v04_SDR_PS_20180914_SDR_2K_HEVC.mov"),
+        Item(name: "China", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_CH_C007_C011_PSNK_v02_SDR_PS_FINAL_20180709_SDR_2K_HEVC.mov"),
+        Item(name: "Sea Stars", url: "https://sylvan.apple.com/Aerials/2x/Videos/BO_A012_C031_SDR_20190726_SDR_2K_HEVC.mov"),
+        Item(name: "New Zealand", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A105_C003_0212CT_FLARE_v10_SDR_PS_FINAL_20180711_SDR_2K_HEVC.mov"),
+        Item(name: "Liwa", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_LW_L001_C003__PSNK_DENOISE_v04_SDR_PS_FINAL_20180803_SDR_2K_HEVC.mov"),
+        Item(name: "Hong Kong", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_HK_H004_C010_PSNK_v08_SDR_PS_20181009_SDR_2K_HEVC.mov"),
+        Item(name: "South Africa to North Asia", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A351_C001_v06_SDR_PS_20180725_SDR_2K_HEVC.mov"),
+        Item(name: "Bumpheads", url: "https://sylvan.apple.com/Aerials/2x/Videos/BO_A014_C008_SDR_20190719_SDR_2K_HEVC.mov"),
+        Item(name: "Atlantic Ocean to Spain and France", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A001_C001_120530_v04_SDR_FINAL_20180706_SDR_2K_HEVC.mov"),
+        Item(name: "San Francisco", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A006_C003_1219EE_CC_v01_SDR_PS_FINAL_20180709_SDR_2K_HEVC.mov"),
+        Item(name: "Dubai", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_DB_D001_C001_PSNK_v06_SDR_PS_20180824_SDR_2K_HEVC.mov"),
+        Item(name: "Jacks", url: "https://sylvan.apple.com/Aerials/2x/Videos/BO_A014_C023_SDR_20190717_F240F3709_SDR_2K_HEVC.mov"),
+        Item(name: "New York", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_N008_C003_PS_v01_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "Antarctica", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_GMT110_112NC_364D_1054_AURORA_ANTARTICA__COMP_FINAL_v34_PS_SDR_20181107_SDR_2K_HEVC.mov"),
+        Item(name: "London", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_L010_C006_PS_v01_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "San Francisco", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_1223LV_FLARE_v21_SDR_PS_FINAL_20180709_F0F5700_SDR_2K_HEVC.mov"),
+        Item(name: "Africa and the Middle East", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A103_C002_0205DG_v12_SDR_FINAL_20180706_SDR_2K_HEVC.mov"),
+        Item(name: "New York", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_N003_C006_PS_v01_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "China", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_C001_C005_PS_v01_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "San Francisco", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A008_C007_011550_CC_v01_SDR_PS_FINAL_20180709_SDR_2K_HEVC.mov"),
+        Item(name: "New York Night", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_GMT307_136NC_134K_8277_NY_NIGHT_01_v25_SDR_PS_20180907_SDR_2K_HEVC.mov"),
+        Item(name: "London", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_L004_C011_PS_v01_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "Hawaii", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_H004_C007_PS_v02_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "Hong Kong", url: "https://sylvan.apple.com/Aerials/2x/Videos/HK_H004_C013_2K_SDR_HEVC.mov"),
+        Item(name: "Dubai", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_DB_D001_C005_COMP_PSNK_v12_SDR_PS_20180912_SDR_2K_HEVC.mov"),
+        Item(name: "San Francisco", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A012_C014_1223PT_v53_SDR_PS_FINAL_20180709_F0F8700_SDR_2K_HEVC.mov"),
+        Item(name: "Hawaii", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_H007_C003_PS_v01_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "Hong Kong", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_HK_H004_C008_PSNK_v19_SDR_PS_20180914_SDR_2K_HEVC.mov"),
+        Item(name: "San Francisco", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_A007_C017_01156B_v02_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "Liwa", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_LW_L001_C006_PSNK_DENOISE_v02_SDR_PS_FINAL_20180709_SDR_2K_HEVC.mov"),
+        Item(name: "Australia", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_GMT060_117NC_363D_1034_AUSTRALIA_v35_SDR_PS_FINAL_20180731_SDR_2K_HEVC.mov"),
+        Item(name: "China", url: "https://sylvan.apple.com/Aerials/2x/Videos/comp_C004_C003_PS_v01_SDR_PS_20180925_SDR_2K_HEVC.mov"),
+        Item(name: "Humpback Whale", url: "https://sylvan.apple.com/Aerials/2x/Videos/g201_WH_D004_L014_SDR_20191031_SDR_2K_HEVC.mov"),
+        Item(name: "California Dolphins", url: "https://sylvan.apple.com/Aerials/2x/Videos/DL_B002_C011_SDR_20191122_SDR_2K_HEVC.mov"),
+        Item(name: "Tahiti Waves", url: "https://sylvan.apple.com/Aerials/2x/Videos/g201_TH_803_A001_8_SDR_20191031_SDR_2K_HEVC.mov"),
+        Item(name: "Tahiti Waves", url: "https://sylvan.apple.com/Aerials/2x/Videos/g201_TH_804_A001_8_SDR_20191031_SDR_2K_HEVC.mov"),
+        Item(name: "Red Sea Coral", url: "https://sylvan.apple.com/Aerials/2x/Videos/RS_A008_C010_SDR_20191218_SDR_2K_HEVC.mov"),
+        Item(name: "Cownose Rays", url: "https://sylvan.apple.com/Aerials/2x/Videos/MEX_A006_C008_SDR_20190923_SDR_2K_HEVC.mov"),
+        Item(name: "California Kelp Forest", url: "https://sylvan.apple.com/Aerials/2x/Videos/g201_CA_A016_C002_SDR_20191114_SDR_2K_HEVC.mov"),
+        Item(name: "Alaskan Jellies", url: "https://sylvan.apple.com/Aerials/2x/Videos/g201_AK_A003_C014_SDR_20191113_SDR_2K_HEVC.mov"),
+        Item(name: "Gray Reef Sharks", url: "https://sylvan.apple.com/Aerials/2x/Videos/FK_U009_C004_SDR_20191220_SDR_2K_HEVC.mov"),
+        Item(name: "Costa Rica Dolphins", url: "https://sylvan.apple.com/Aerials/2x/Videos/CR_A009_C007_SDR_20191113_SDR_2K_HEVC.mov"),
+        Item(name: "Alaskan Jellies", url: "https://sylvan.apple.com/Aerials/2x/Videos/AK_A004_C012_SDR_20191217_SDR_2K_HEVC.mov"),
     ]
 
     static var playlist: [Item] {
         get {
-            if let data = d.data(forKey: "wb.aerialPlaylist"),
+            // V2：旧钥匙 wb.aerialPlaylist 存的是挑了老 H264 版的清单，
+            // 大半文件已被 Apple 删除，直接作废不用
+            if let data = d.data(forKey: "wb.aerialPlaylistV2"),
                let list = try? JSONDecoder().decode([Item].self, from: data),
                !list.isEmpty {
                 return list
@@ -57,7 +151,8 @@ enum WBAerial {
         }
         set {
             if let data = try? JSONEncoder().encode(newValue) {
-                d.set(data, forKey: "wb.aerialPlaylist")
+                d.set(data, forKey: "wb.aerialPlaylistV2")
+                d.removeObject(forKey: "wb.aerialPlaylist")
             }
         }
     }
@@ -143,48 +238,96 @@ enum WBAerial {
         notifyChanged()
     }
 
-    // MARK: 拉清单
+    // MARK: 拉清单（全量：所有来源一起拉，合并去重）
     private static var fetching = false
     static func fetchPlaylistIfNeeded() {
         startMonitorIfNeeded()
-        guard !fetching, let url = URL(string: entriesURL) else { return }
+        guard !fetching else { return }
+        // 拉到过全量清单且不到一天，不重复拉，省流量
+        let last = d.double(forKey: "wb.aerialFetchedAt")
+        if playlist.count > fallback.count,
+           Date().timeIntervalSince1970 - last < 24 * 3600 { return }
         fetching = true
-        var req = URLRequest(url: url, timeoutInterval: 20)
-        req.setValue("AppleTV/11.0", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: req) { data, _, _ in
-            DispatchQueue.main.async {
-                fetching = false
-                guard let data = data,
-                      let obj = try? JSONSerialization.jsonObject(with: data)
+        let group = DispatchGroup()
+        var perSource: [[Item]] = Array(repeating: [], count: manifestURLs.count)
+        let lock = NSLock()
+        for (i, s) in manifestURLs.enumerated() {
+            guard let url = URL(string: s) else { continue }
+            group.enter()
+            var req = URLRequest(url: url, timeoutInterval: 30)
+            req.setValue("AppleTV/11.0", forHTTPHeaderField: "User-Agent")
+            URLSession.shared.dataTask(with: req) { data, _, _ in
+                defer { group.leave() }
+                guard var data = data else { return }
+                if s.hasSuffix(".tar") {
+                    guard let json = extractEntriesJSON(from: data) else { return }
+                    data = json
+                }
+                guard let obj = try? JSONSerialization.jsonObject(with: data)
                 else { return }
                 var items: [Item] = []
                 collect(from: obj, into: &items)
-                // 去重、至少比兜底多才换，免得拉到半份清单把好的覆盖了
-                var seen = Set<String>()
-                items = items.filter { seen.insert($0.url).inserted }
-                guard items.count > fallback.count else { return }
-                let oldCurrentURL = current?.url
-                playlist = items
-                if let old = oldCurrentURL,
-                   let idx = items.firstIndex(where: { $0.url == old }) {
-                    currentIndex = idx
-                } else if currentIndex >= items.count {
-                    currentIndex = 0
+                lock.lock(); perSource[i] = items; lock.unlock()
+            }.resume()
+        }
+        group.notify(queue: .main) {
+            fetching = false
+            var seen = Set<String>()
+            var items: [Item] = []
+            for list in perSource {
+                for item in list where seen.insert(item.url).inserted {
+                    items.append(item)
                 }
-                notifyChanged()
             }
-        }.resume()
+            // 至少比内置全量兜底多才换，免得只拉到半份把好的覆盖了
+            guard items.count > fallback.count else { return }
+            let oldCurrentURL = current?.url
+            playlist = items
+            d.set(Date().timeIntervalSince1970, forKey: "wb.aerialFetchedAt")
+            if let old = oldCurrentURL,
+               let idx = items.firstIndex(where: { $0.url == old }) {
+                currentIndex = idx
+            } else if currentIndex >= items.count {
+                currentIndex = 0
+            }
+            notifyChanged()
+        }
     }
 
-    /// 清单结构各版本不一样，递归找带视频地址的字典：
-    /// tvOS11 是 assets 里 url-1080-H264 + accessibilityLabel，
-    /// tvOS10 是 name + assets 里 url。两种都认。
+    /// tar 包里抠 entries.json（ustar 格式，512 字节一块）
+    private static func extractEntriesJSON(from tar: Data) -> Data? {
+        var offset = 0
+        while offset + 512 <= tar.count {
+            let header = tar.subdata(in: offset..<(offset + 512))
+            func field(_ r: Range<Int>) -> String {
+                let bytes = header.subdata(in: r).prefix { $0 != 0 }
+                return String(bytes: bytes, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespaces) ?? ""
+            }
+            var name = field(0..<100)
+            let prefix = field(345..<500)
+            if !prefix.isEmpty { name = prefix + "/" + name }
+            let size = Int(field(124..<136), radix: 8) ?? 0
+            if name.hasSuffix("entries.json"), size > 0,
+               offset + 512 + size <= tar.count {
+                return tar.subdata(in: (offset + 512)..<(offset + 512 + size))
+            }
+            if name.isEmpty && size == 0 { break }
+            offset += 512 + ((size + 511) / 512) * 512
+        }
+        return nil
+    }
+
+    /// 清单结构各版本不一样，递归找带视频地址的字典。
+    /// 版本优先 url-1080-SDR（1080p HEVC，现行目录、文件小一半），
+    /// 老 url-1080-H264（/Videos/ 老目录，大半已被 Apple 删除，
+    /// 只剩 Hong Kong 等少数能播）只作兜底，tvOS10 的 url 最后。
     private static func collect(from obj: Any, into items: inout [Item]) {
         if let dict = obj as? [String: Any] {
-            let urlKeys = ["url-1080-H264", "url-1080-SDR", "url"]
+            let urlKeys = ["url-1080-SDR", "url-1080-H264", "url"]
             if let key = urlKeys.first(where: { dict[$0] is String }),
                let url = dict[key] as? String,
-               url.hasPrefix("https://"), url.contains(".mov") {
+               url.hasPrefix("http"), url.contains(".mov") {
                 let name = (dict["accessibilityLabel"] as? String)
                     ?? (dict["name"] as? String) ?? "Apple TV 航拍"
                 items.append(Item(name: name, url: url))
@@ -207,11 +350,14 @@ final class WBAerialPlayer {
     private var loadedIndex = -1
     private var loadedURL = ""
     private var failureCount = 0
+    private var stallWork: DispatchWorkItem?
     private(set) var layerCount = 0
 
     private init() {
         player.isMuted = true
         player.actionAtItemEnd = .none
+        // 航拍文件大，别等攒够缓冲才播，有画面就先动起来
+        player.automaticallyWaitsToMinimizeStalling = false
         NotificationCenter.default.addObserver(
             self, selector: #selector(resumeIfNeeded),
             name: UIApplication.willEnterForegroundNotification, object: nil)
@@ -246,7 +392,9 @@ final class WBAerialPlayer {
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
         if let o = failObserver { NotificationCenter.default.removeObserver(o) }
         statusObservation?.invalidate()
+        stallWork?.cancel()
         let playerItem = AVPlayerItem(url: url)
+        playerItem.preferredForwardBufferDuration = 5
         player.replaceCurrentItem(with: playerItem)
         let idx = loadedIndex
         endObserver = NotificationCenter.default.addObserver(
@@ -265,6 +413,7 @@ final class WBAerialPlayer {
             DispatchQueue.main.async {
                 if item.status == .readyToPlay {
                     self?.failureCount = 0
+                    self?.stallWork?.cancel()
                     self?.refreshPlayback()
                     WBAerial.notifyChanged()
                 } else if item.status == .failed {
@@ -272,6 +421,16 @@ final class WBAerialPlayer {
                 }
             }
         }
+        // 卡住不报错也不出画面（文件没了/网拉不动）就别死等：
+        // 15 秒没 ready 自动跳下一段，轮播自己找能播的
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.loadedIndex == idx,
+                  self.player.currentItem?.status != .readyToPlay,
+                  self.layerCount > 0, WBAerial.canPlayNow else { return }
+            self.handleFailure(from: idx)
+        }
+        stallWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
         refreshPlayback()
     }
 
@@ -339,6 +498,7 @@ final class WBAppearanceSettingsViewController: UIViewController,
     private var sourceButtons: [UIButton] = []
     private let aerialCard = UIView()
     private let aerialNameLabel = UILabel()
+    private let aerialSubLabel = UILabel()
     private let aerialThumb = UIImageView()
     private let fontValueLabel = UILabel()
     private var colorDots: [UIButton] = []
@@ -879,11 +1039,10 @@ final class WBAppearanceSettingsViewController: UIViewController,
         aerialThumb.heightAnchor.constraint(equalToConstant: 40).isActive = true
         aerialNameLabel.font = UIFont.systemFont(ofSize: 15, weight: .medium)
         aerialNameLabel.numberOfLines = 1
-        let aerialSub = UILabel()
-        aerialSub.text = "Apple TV 航拍"
-        aerialSub.font = UIFont.systemFont(ofSize: 12)
-        aerialSub.textColor = .gray
-        let nameStack = UIStackView(arrangedSubviews: [aerialNameLabel, aerialSub])
+        aerialSubLabel.text = "Apple TV 航拍"
+        aerialSubLabel.font = UIFont.systemFont(ofSize: 12)
+        aerialSubLabel.textColor = .gray
+        let nameStack = UIStackView(arrangedSubviews: [aerialNameLabel, aerialSubLabel])
         nameStack.axis = .vertical
         nameStack.spacing = 2
         let next = UIButton(type: .system)
@@ -1338,6 +1497,7 @@ final class WBAppearanceSettingsViewController: UIViewController,
         aerialCard.isHidden = kind != "aerial"
         wifiSwitch.isOn = WBAerial.wifiOnly
         aerialNameLabel.text = WBAerial.current?.name ?? "航拍"
+        aerialSubLabel.text = "Apple TV 航拍 · 第 \(WBAerial.currentIndex + 1)/\(WBAerial.playlist.count) 段"
         if let entry = WBAppearance.recentBgs.first(where: { $0.kind == "aerial" }),
            !entry.thumbPath.isEmpty {
             aerialThumb.image = UIImage(contentsOfFile: entry.thumbPath)
