@@ -43,8 +43,6 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private let bgView = WBChatBackgroundView()
     private var readTimer: Timer?
     private var previewFileURL: URL?
-    private var bgPickerKind = "image"
-    private var pickingBgAudio = false
     private let inputContainer = UIView()
     private var inputBottomConstraint: NSLayoutConstraint!
     private let mentionScroll = UIScrollView()
@@ -555,8 +553,17 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         title = n > 0 ? "群聊（\(n + 1)）" : "群聊"
     }
 
+    private var lastBgSignature = ""
     @objc private func appearanceChanged() {
-        bgView.reload()
+        // 只改字体/字号时不重载背景，免得背景视频从头播
+        let sig = [WBAppearance.bgKind, WBAppearance.bgPath,
+                   "\(WBAppearance.bgDim)", "\(WBAppearance.bgMuted)",
+                   "\(WBAppearance.bgClipStart)", "\(WBAppearance.bgClipEnd)",
+                   WBAppearance.bgAudioPath].joined(separator: "|")
+        if sig != lastBgSignature {
+            lastBgSignature = sig
+            bgView.reload()
+        }
         tableView.reloadData()
     }
 
@@ -1274,23 +1281,6 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                                didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
         picker.dismiss(animated: true, completion: nil)
         let mediaType = info[.mediaType] as? String ?? ""
-        if bgPickerKind == "bg-video" || bgPickerKind == "bg-image" {
-            let kind = bgPickerKind == "bg-video" ? "video" : "image"
-            bgPickerKind = ""
-            if kind == "video", let url = info[.mediaURL] as? URL {
-                wbToast("正在设视频背景…")
-                WBAppearance.setLocalBackground(from: url, kind: "video") { [weak self] ok in
-                    self?.wbToast(ok ? "视频背景设好了，静音循环" : "视频背景没设成，换一个试试")
-                }
-            } else if let image = info[.originalImage] as? UIImage {
-                WBAppearance.setLocalImage(image) { [weak self] ok in
-                    self?.wbToast(ok ? "图片背景设好了" : "图片背景没设成")
-                }
-            } else {
-                wbToast("没选到，背景没改")
-            }
-            return
-        }
         if mediaType == "public.movie", let url = info[.mediaURL] as? URL {
             let name = url.lastPathComponent
             if let data = try? Data(contentsOf: url) {
@@ -1320,14 +1310,6 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     func documentPicker(_ controller: UIDocumentPickerViewController,
                         didPickDocumentsAt urls: [URL]) {
         guard let url = urls.first else { return }
-        if pickingBgAudio {
-            pickingBgAudio = false
-            wbToast("正在设背景声音…")
-            WBAppearance.setLocalAudio(from: url) { [weak self] ok in
-                self?.wbToast(ok ? "背景声音设好了，和画面分开播" : "背景声音没设成，换一个文件试试")
-            }
-            return
-        }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url) else {
@@ -1571,220 +1553,19 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         }.resume()
     }
 
-    // MARK: - 右上角三点菜单：聊天背景 / 字号
+    // MARK: - 右上角三点：打开外观设置页（一页调完）
 
-    // 群聊页嵌在容器里，右上角三点在容器上，容器转调这里
+    // 群聊页嵌在容器里，右上角三点在容器上，容器转调这里。
+    // 老板嫌以前十来项一长串菜单太夸张，现在点三点直接进外观页：
+    // 画面 / 声音 / 字体字号都在一页，顶部预览，改完立刻生效。
     @objc func moreTapped() {
-        let sheet = UIAlertController(
-            title: "聊天外观",
-            message: WBAppearance.hasBackground
-                ? "当前背景：\(WBAppearance.bgKind == "video" ? "视频" : "图片")（\(WBAppearance.bgSource)）"
-                : "当前没设背景",
-            preferredStyle: .actionSheet)
-        sheet.addAction(UIAlertAction(title: "背景图片（本地相册）", style: .default) { [weak self] _ in
-            self?.pickBackground(kind: "bg-image")
-        })
-        sheet.addAction(UIAlertAction(title: "背景视频（本地相册，静音循环）", style: .default) { [weak self] _ in
-            self?.pickBackground(kind: "bg-video")
-        })
-        sheet.addAction(UIAlertAction(title: "在线背景链接（图片/视频）", style: .default) { [weak self] _ in
-            self?.onlineBackgroundTapped()
-        })
-        sheet.addAction(UIAlertAction(
-            title: WBAppearance.bgMuted ? "背景视频声音：关（点开）" : "背景视频声音：开（点关）",
-            style: .default) { [weak self] _ in
-            WBAppearance.bgMuted = !WBAppearance.bgMuted
-            self?.wbToast(WBAppearance.bgMuted ? "背景视频静音了" : "背景视频有声音了")
-        })
-        sheet.addAction(UIAlertAction(title: "背景片段起止循环", style: .default) { [weak self] _ in
-            self?.clipTapped()
-        })
-        sheet.addAction(UIAlertAction(title: "背景变暗程度", style: .default) { [weak self] _ in
-            self?.dimTapped()
-        })
-        sheet.addAction(UIAlertAction(title: "背景声音单独选（本地音频/视频）", style: .default) { [weak self] _ in
-            self?.pickBgAudio()
-        })
-        sheet.addAction(UIAlertAction(title: "在线背景声音链接", style: .default) { [weak self] _ in
-            self?.onlineBgAudioTapped()
-        })
-        if WBAppearance.hasSeparateAudio {
-            sheet.addAction(UIAlertAction(title: "清除单独背景声音", style: .destructive) { [weak self] _ in
-                WBAppearance.clearSeparateAudio()
-                self?.wbToast("单独背景声音清除了")
-            })
+        let vc = WBAppearanceSettingsViewController()
+        if let nav = navigationController {
+            nav.pushViewController(vc, animated: true)
+        } else {
+            present(UINavigationController(rootViewController: vc),
+                    animated: true, completion: nil)
         }
-        sheet.addAction(UIAlertAction(title: "聊天字体", style: .default) { [weak self] _ in
-            self?.fontFamilyTapped()
-        })
-        sheet.addAction(UIAlertAction(title: "聊天字号", style: .default) { [weak self] _ in
-            self?.fontSizeTapped()
-        })
-        if WBAppearance.hasBackground {
-            sheet.addAction(UIAlertAction(title: "清除背景", style: .destructive) { [weak self] _ in
-                WBAppearance.clearBackground()
-                self?.wbToast("背景清除了")
-            })
-        }
-        sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
-        if let pop = sheet.popoverPresentationController {
-            pop.sourceView = view
-            pop.sourceRect = CGRect(x: view.bounds.width - 40, y: 60, width: 1, height: 1)
-        }
-        present(sheet, animated: true, completion: nil)
-    }
-
-    private func pickBackground(kind: String) {
-        bgPickerKind = kind
-        let picker = UIImagePickerController()
-        picker.sourceType = .photoLibrary
-        picker.mediaTypes = kind == "bg-video" ? ["public.movie"] : ["public.image"]
-        picker.delegate = self
-        present(picker, animated: true, completion: nil)
-    }
-
-    private func onlineBackgroundTapped() {
-        let alert = UIAlertController(
-            title: "在线背景链接",
-            message: "粘贴图片或视频直链（.jpg/.png/.mp4/.mov 结尾）。下载缓存到 App 里，不每次重新下。",
-            preferredStyle: .alert)
-        alert.addTextField { field in
-            field.placeholder = "https://…/bg.mp4"
-            field.keyboardType = .URL
-            field.autocapitalizationType = .none
-            field.autocorrectionType = .no
-        }
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
-        alert.addAction(UIAlertAction(title: "设为背景", style: .default) { [weak self, weak alert] _ in
-            let text = (alert?.textFields?.first?.text ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return }
-            self?.wbToast("正在下载背景…")
-            WBAppearance.setOnlineBackground(urlString: text) { ok, msg in
-                self?.wbToast(msg)
-                _ = ok
-            }
-        })
-        present(alert, animated: true, completion: nil)
-    }
-
-    private func clipTapped() {
-        let alert = UIAlertController(
-            title: "背景片段起止循环",
-            message: "只循环视频里这一段。开始和结束都填秒数，比如开始 5、结束 15。结束填 0 就是整段循环。",
-            preferredStyle: .alert)
-        alert.addTextField { field in
-            field.placeholder = "开始秒数"
-            field.keyboardType = .decimalPad
-            field.text = WBAppearance.bgClipStart > 0 ? "\(WBAppearance.bgClipStart)" : ""
-        }
-        alert.addTextField { field in
-            field.placeholder = "结束秒数（0=整段）"
-            field.keyboardType = .decimalPad
-            field.text = WBAppearance.bgClipEnd > 0 ? "\(WBAppearance.bgClipEnd)" : ""
-        }
-        alert.addAction(UIAlertAction(title: "整段循环", style: .default) { [weak self] _ in
-            WBAppearance.bgClipStart = 0
-            WBAppearance.bgClipEnd = 0
-            self?.wbToast("背景整段循环")
-        })
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
-        alert.addAction(UIAlertAction(title: "就循环这一段", style: .default) { [weak self, weak alert] _ in
-            let start = Double(alert?.textFields?[0].text ?? "") ?? 0
-            let end = Double(alert?.textFields?[1].text ?? "") ?? 0
-            if end > 0 && end <= start {
-                self?.wbAlert("起止不对", "结束秒数要比开始秒数大")
-                return
-            }
-            WBAppearance.bgClipStart = max(0, start)
-            WBAppearance.bgClipEnd = max(0, end)
-            self?.wbToast(end > 0 ? "背景只循环 \(start) 到 \(end) 秒" : "背景整段循环")
-        })
-        present(alert, animated: true, completion: nil)
-    }
-
-    private func pickBgAudio() {
-        pickingBgAudio = true
-        let picker = UIDocumentPickerViewController(
-            documentTypes: ["public.audio", "public.movie"], in: .import)
-        picker.delegate = self
-        present(picker, animated: true, completion: nil)
-    }
-
-    private func onlineBgAudioTapped() {
-        let alert = UIAlertController(
-            title: "在线背景声音链接",
-            message: "粘贴音频或视频直链，只取声音播，和背景画面分开自由组合。下载缓存到 App 里。",
-            preferredStyle: .alert)
-        alert.addTextField { field in
-            field.placeholder = "https://…/sound.mp3"
-            field.keyboardType = .URL
-            field.autocapitalizationType = .none
-            field.autocorrectionType = .no
-        }
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
-        alert.addAction(UIAlertAction(title: "设为背景声音", style: .default) { [weak self, weak alert] _ in
-            let text = (alert?.textFields?.first?.text ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return }
-            self?.wbToast("正在下载背景声音…")
-            WBAppearance.setOnlineAudio(urlString: text) { _, msg in
-                self?.wbToast(msg)
-            }
-        })
-        present(alert, animated: true, completion: nil)
-    }
-
-    private func fontFamilyTapped() {
-        let sheet = UIAlertController(title: "聊天字体",
-                                      message: "内置字体，不用下载",
-                                      preferredStyle: .actionSheet)
-        for choice in WBAppearance.fontChoices {
-            let mark = WBAppearance.fontName == choice.name ? " ✓" : ""
-            sheet.addAction(UIAlertAction(title: choice.label + mark, style: .default) { _ in
-                WBAppearance.fontName = choice.name
-            })
-        }
-        sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
-        if let pop = sheet.popoverPresentationController {
-            pop.sourceView = view
-            pop.sourceRect = CGRect(x: view.bounds.width - 40, y: 60, width: 1, height: 1)
-        }
-        present(sheet, animated: true, completion: nil)
-    }
-
-    private func dimTapped() {
-        let sheet = UIAlertController(title: "背景变暗程度",
-                                      message: "越暗文字越清楚", preferredStyle: .actionSheet)
-        for (label, v) in [("不变暗", CGFloat(0)), ("轻微", CGFloat(0.2)),
-                           ("中等", CGFloat(0.4)), ("很暗", CGFloat(0.65))] {
-            sheet.addAction(UIAlertAction(title: label, style: .default) { _ in
-                WBAppearance.bgDim = v
-            })
-        }
-        sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
-        if let pop = sheet.popoverPresentationController {
-            pop.sourceView = view
-            pop.sourceRect = CGRect(x: view.bounds.width - 40, y: 60, width: 1, height: 1)
-        }
-        present(sheet, animated: true, completion: nil)
-    }
-
-    private func fontSizeTapped() {
-        let sheet = UIAlertController(title: "聊天字号",
-                                      message: "现在 \(Int(WBAppearance.fontSize)) 号",
-                                      preferredStyle: .actionSheet)
-        for size in [CGFloat(14), 16, 18, 20, 22] {
-            sheet.addAction(UIAlertAction(title: "\(Int(size)) 号字", style: .default) { _ in
-                WBAppearance.fontSize = size
-            })
-        }
-        sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
-        if let pop = sheet.popoverPresentationController {
-            pop.sourceView = view
-            pop.sourceRect = CGRect(x: view.bounds.width - 40, y: 60, width: 1, height: 1)
-        }
-        present(sheet, animated: true, completion: nil)
     }
 
     // MARK: - 文件直接预览（QuickLook，不进下载列表）

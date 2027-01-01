@@ -47,7 +47,7 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
         case 0: return 1
         case 2: return 1
         case 4: return 3
-        case 5: return 2
+        case 5: return 1
         default: return 2
         }
     }
@@ -128,15 +128,10 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
             cell.detailTextLabel?.textColor = UIColor.gray
             cell.accessoryType = .disclosureIndicator
         case (5, 0):
-            cell.selectionStyle = .none
-            cell.textLabel?.text = "聊天背景"
-            cell.detailTextLabel?.text = "在聊天窗口右上角三点菜单里设：本地/在线图片和视频都行"
+            cell.textLabel?.text = "聊天外观"
+            cell.detailTextLabel?.text = "画面 / 声音 / 字体 / 字号一页调，聊天右上角三点也是进这里"
             cell.detailTextLabel?.textColor = UIColor.gray
             cell.detailTextLabel?.numberOfLines = 0
-        case (5, 1):
-            cell.textLabel?.text = "聊天字号"
-            cell.detailTextLabel?.text = "现在 \(Int(WBAppearance.fontSize)) 号，点这里换"
-            cell.detailTextLabel?.textColor = UIColor.gray
             cell.accessoryType = .disclosureIndicator
         default:
             cell.textLabel?.text = "退出登录"
@@ -162,12 +157,9 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
             changePasswordTapped()
         case (4, 2):
             confirmLogout()
-        case (5, 1):
-            let sizes: [CGFloat] = [14, 16, 18, 20, 22]
-            let i = sizes.firstIndex(of: WBAppearance.fontSize) ?? 1
-            WBAppearance.fontSize = sizes[(i + 1) % sizes.count]
-            tableView.reloadData()
-            wbToast("字号换成 \(Int(WBAppearance.fontSize)) 号")
+        case (5, 0):
+            navigationController?.pushViewController(
+                WBAppearanceSettingsViewController(), animated: true)
         default:
             break
         }

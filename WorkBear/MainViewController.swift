@@ -26,7 +26,7 @@ final class MainViewController: UIViewController {
         // 把群聊的导航按钮搬到容器上（子 VC 的 navigationItem 不显示）。
         // 2027-01-01 老板截图：标题没人数、右上角只有搜索没三点——就是因为
         // 人数和三点菜单都加在子 VC 上，被容器盖住了。容器这边必须同步：
-        // 标题带人数，右上角搜索 + 三点（背景/字体/字号入口）。
+        // 标题带人数，右上角搜索 + 三点（进外观设置页）。
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             image: UIImage(systemName: "line.horizontal.3"),
             style: .plain, target: self, action: #selector(menuTapped))
@@ -164,7 +164,7 @@ final class MainViewController: UIViewController {
         updateTitleCount()
     }
 
-    /// 右上角三点：转给群聊页的外观菜单（背景/字体/字号）
+    /// 右上角三点：转给群聊页，打开外观设置页
     @objc private func moreTapped() { groupChat.moreTapped() }
 
     @objc private func searchTapped() {

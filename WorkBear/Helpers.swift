@@ -440,8 +440,11 @@ final class WBChatBackgroundView: UIView {
     private var endObserver: NSObjectProtocol?
     private var timeObserver: Any?
     private var audioPlayer: AVAudioPlayer?
+    /// 外观设置页的预览用：只看画面不出声，免得和聊天页背景声音叠一起
+    private let forceMuted: Bool
 
-    override init(frame: CGRect) {
+    init(frame: CGRect = .zero, forceMuted: Bool = false) {
+        self.forceMuted = forceMuted
         super.init(frame: frame)
         isUserInteractionEnabled = false
         backgroundColor = WBColor.chatBackground
@@ -477,8 +480,8 @@ final class WBChatBackgroundView: UIView {
             let item = AVPlayerItem(url: URL(fileURLWithPath: WBAppearance.bgPath))
             let p = AVPlayer(playerItem: item)
             // 有单独声音时画面视频静音，声音走单独那条，自由组合不打架
-            p.isMuted = WBAppearance.bgMuted || WBAppearance.hasSeparateAudio
-            if !WBAppearance.bgMuted {
+            p.isMuted = forceMuted || WBAppearance.bgMuted || WBAppearance.hasSeparateAudio
+            if !forceMuted && !WBAppearance.bgMuted {
                 try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
                 try? AVAudioSession.sharedInstance().setActive(true)
             }
@@ -509,6 +512,12 @@ final class WBChatBackgroundView: UIView {
         bringSubviewToFront(dimView)
     }
 
+    /// 外观页拖变暗滑杆时只改这一层，不重载视频
+    func applyDim(_ value: CGFloat) {
+        dimView.backgroundColor = UIColor.black.withAlphaComponent(
+            WBAppearance.hasBackground ? value : 0)
+    }
+
     private func seekToClipStart() {
         guard let player = player else { return }
         let start = max(0, WBAppearance.bgClipStart)
@@ -521,7 +530,7 @@ final class WBChatBackgroundView: UIView {
     private func startSeparateAudioIfNeeded() {
         audioPlayer?.stop()
         audioPlayer = nil
-        guard WBAppearance.hasSeparateAudio, !WBAppearance.bgMuted else { return }
+        guard !forceMuted, WBAppearance.hasSeparateAudio, !WBAppearance.bgMuted else { return }
         try? AVAudioSession.sharedInstance().setCategory(
             .playback, mode: .default, options: [.mixWithOthers])
         try? AVAudioSession.sharedInstance().setActive(true)
@@ -542,4 +551,539 @@ final class WBChatBackgroundView: UIView {
         player = nil
     }
     deinit { stopVideo() }
+}
+
+// MARK: - 外观设置页（一页调完，不再一项一个菜单）
+// 老板 2027-01-01 截图嫌三点菜单十来项一长串、每样还要再弹一层，太夸张。
+// 改成一个设置页：顶部预览，下面画面 / 声音 / 字体字号三块，
+// 所有开关滑杆都在这一页，改完立刻生效、立刻在预览里看见。
+
+final class WBAppearanceSettingsViewController: UIViewController,
+    UIImagePickerControllerDelegate, UINavigationControllerDelegate,
+    UIDocumentPickerDelegate, UITextFieldDelegate {
+
+    private let previewBg = WBChatBackgroundView(forceMuted: true)
+    private let previewOther = UITextView()
+    private let previewMine = UITextView()
+    private let bgStatus = UILabel()
+    private let audioStatus = UILabel()
+    private let onlineBgField = UITextField()
+    private let onlineAudioField = UITextField()
+    private let clipStartField = UITextField()
+    private let clipEndField = UITextField()
+    private let dimSlider = UISlider()
+    private let dimValue = UILabel()
+    private let soundSwitch = UISwitch()
+    private let sizeSlider = UISlider()
+    private let sizeValue = UILabel()
+    private var fontButtons: [UIButton] = []
+    private var pickKind = ""
+    private var lastBgSignature = ""
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "聊天外观"
+        view.backgroundColor = UIColor(red: 0.96, green: 0.96, blue: 0.96, alpha: 1)
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            title: "完成", style: .done, target: self, action: #selector(doneTapped))
+
+        let scroll = UIScrollView()
+        scroll.keyboardDismissMode = .interactive
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scroll)
+        scroll.wbPin(to: view)
+
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 16
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: scroll.topAnchor, constant: 16),
+            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            stack.bottomAnchor.constraint(equalTo: scroll.bottomAnchor, constant: -24)
+        ])
+
+        stack.addArrangedSubview(makePreview())
+        stack.addArrangedSubview(makePictureCard())
+        stack.addArrangedSubview(makeSoundCard())
+        stack.addArrangedSubview(makeFontCard())
+
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appearanceChanged),
+            name: .wbAppearanceChanged, object: nil)
+        lastBgSignature = bgSignatureExcludingDim()
+        refresh()
+    }
+
+    @objc private func doneTapped() {
+        view.endEditing(true)
+        if let nav = navigationController, nav.viewControllers.count > 1 {
+            nav.popViewController(animated: true)
+        } else {
+            dismiss(animated: true, completion: nil)
+        }
+    }
+
+    private func bgSignatureExcludingDim() -> String {
+        [WBAppearance.bgKind, WBAppearance.bgPath, "\(WBAppearance.bgMuted)",
+         "\(WBAppearance.bgClipStart)", "\(WBAppearance.bgClipEnd)",
+         WBAppearance.bgAudioPath].joined(separator: "|")
+    }
+
+    @objc private func appearanceChanged() {
+        let sig = bgSignatureExcludingDim()
+        if sig != lastBgSignature {
+            lastBgSignature = sig
+            previewBg.reload()
+        }
+        refresh()
+    }
+
+    // MARK: 顶部预览
+
+    private func makePreview() -> UIView {
+        let box = UIView()
+        box.layer.cornerRadius = 14
+        box.layer.masksToBounds = true
+        box.heightAnchor.constraint(equalToConstant: 168).isActive = true
+        previewBg.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(previewBg)
+        previewBg.wbPin(to: box)
+
+        for (tv, text, mine) in [(previewOther, "熊大：老板，改好了，你看看", false),
+                                 (previewMine, "好，就这样", true)] {
+            tv.text = text
+            tv.isEditable = false
+            tv.isSelectable = false
+            tv.isScrollEnabled = false
+            tv.backgroundColor = mine ? WBColor.bubbleMine
+                : UIColor.white.withAlphaComponent(0.92)
+            tv.layer.cornerRadius = 12
+            tv.textContainerInset = UIEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+            tv.translatesAutoresizingMaskIntoConstraints = false
+            box.addSubview(tv)
+        }
+        NSLayoutConstraint.activate([
+            previewOther.topAnchor.constraint(equalTo: box.topAnchor, constant: 18),
+            previewOther.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 14),
+            previewOther.widthAnchor.constraint(lessThanOrEqualTo: box.widthAnchor, multiplier: 0.72),
+            previewMine.topAnchor.constraint(equalTo: previewOther.bottomAnchor, constant: 16),
+            previewMine.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -14),
+            previewMine.widthAnchor.constraint(lessThanOrEqualTo: box.widthAnchor, multiplier: 0.72)
+        ])
+        return box
+    }
+
+    // MARK: 通用小件
+
+    private func makeCard(_ title: String) -> (UIView, UIStackView) {
+        let card = UIView()
+        card.backgroundColor = .white
+        card.layer.cornerRadius = 14
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14)
+        ])
+        let label = UILabel()
+        label.text = title
+        label.font = UIFont.boldSystemFont(ofSize: 17)
+        stack.addArrangedSubview(label)
+        return (card, stack)
+    }
+
+    private func makeButton(_ title: String, action: Selector,
+                            destructive: Bool = false) -> UIButton {
+        let b = UIButton(type: .system)
+        b.setTitle(title, for: .normal)
+        b.titleLabel?.font = UIFont.systemFont(ofSize: 15)
+        b.setTitleColor(destructive ? WBColor.danger : WBColor.accent, for: .normal)
+        b.backgroundColor = UIColor(red: 0.93, green: 0.96, blue: 0.94, alpha: 1)
+        b.layer.cornerRadius = 9
+        b.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        b.addTarget(self, action: action, for: .touchUpInside)
+        return b
+    }
+
+    private func buttonRow(_ buttons: [UIButton]) -> UIStackView {
+        let row = UIStackView(arrangedSubviews: buttons)
+        row.axis = .horizontal
+        row.spacing = 10
+        row.distribution = .fillEqually
+        return row
+    }
+
+    private func statusLabel(_ label: UILabel) {
+        label.font = UIFont.systemFont(ofSize: 14)
+        label.textColor = .darkGray
+        label.numberOfLines = 0
+    }
+
+    private func noteLabel(_ text: String) -> UILabel {
+        let label = UILabel()
+        label.text = text
+        label.font = UIFont.systemFont(ofSize: 13)
+        label.textColor = .gray
+        label.numberOfLines = 0
+        return label
+    }
+
+    private func linkField(_ field: UITextField, placeholder: String) {
+        field.placeholder = placeholder
+        field.font = UIFont.systemFont(ofSize: 14)
+        field.keyboardType = .URL
+        field.autocapitalizationType = .none
+        field.autocorrectionType = .no
+        field.borderStyle = .roundedRect
+        field.delegate = self
+        field.heightAnchor.constraint(equalToConstant: 40).isActive = true
+    }
+
+    private func linkRow(_ field: UITextField, buttonTitle: String,
+                         action: Selector) -> UIStackView {
+        let button = makeButton(buttonTitle, action: action)
+        button.widthAnchor.constraint(equalToConstant: 76).isActive = true
+        let row = UIStackView(arrangedSubviews: [field, button])
+        row.axis = .horizontal
+        row.spacing = 10
+        return row
+    }
+
+    // MARK: 画面
+
+    private func makePictureCard() -> UIView {
+        let (card, stack) = makeCard("画面")
+        statusLabel(bgStatus)
+        stack.addArrangedSubview(bgStatus)
+        stack.addArrangedSubview(buttonRow([
+            makeButton("本地图片", action: #selector(pickImage)),
+            makeButton("本地视频", action: #selector(pickVideo)),
+            makeButton("清除背景", action: #selector(clearBg), destructive: true)
+        ]))
+        linkField(onlineBgField, placeholder: "在线图片/视频链接 https://…")
+        stack.addArrangedSubview(linkRow(onlineBgField, buttonTitle: "应用",
+                                         action: #selector(applyOnlineBg)))
+
+        let dimTitle = UILabel()
+        dimTitle.text = "变暗"
+        dimTitle.font = UIFont.systemFont(ofSize: 15)
+        dimSlider.minimumValue = 0
+        dimSlider.maximumValue = 0.8
+        dimSlider.value = Float(WBAppearance.bgDim)
+        dimSlider.addTarget(self, action: #selector(dimChanging), for: .valueChanged)
+        dimSlider.addTarget(self, action: #selector(dimCommitted),
+                            for: [.touchUpInside, .touchUpOutside])
+        dimValue.font = UIFont.systemFont(ofSize: 14)
+        dimValue.textColor = .darkGray
+        dimValue.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        dimValue.textAlignment = .right
+        let dimRow = UIStackView(arrangedSubviews: [dimTitle, dimSlider, dimValue])
+        dimRow.axis = .horizontal
+        dimRow.spacing = 10
+        dimRow.alignment = .center
+        stack.addArrangedSubview(dimRow)
+        stack.addArrangedSubview(noteLabel("背景越暗，聊天文字越清楚。拖动时上面预览立刻变。"))
+
+        let clipTitle = UILabel()
+        clipTitle.text = "视频片段循环（秒）"
+        clipTitle.font = UIFont.systemFont(ofSize: 15)
+        stack.addArrangedSubview(clipTitle)
+        for (field, placeholder) in [(clipStartField, "开始"), (clipEndField, "结束，0=整段")] {
+            field.placeholder = placeholder
+            field.font = UIFont.systemFont(ofSize: 14)
+            field.keyboardType = .decimalPad
+            field.borderStyle = .roundedRect
+            field.delegate = self
+            field.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        }
+        clipStartField.text = WBAppearance.bgClipStart > 0
+            ? trimSeconds(WBAppearance.bgClipStart) : ""
+        clipEndField.text = WBAppearance.bgClipEnd > 0
+            ? trimSeconds(WBAppearance.bgClipEnd) : ""
+        let toLabel = UILabel()
+        toLabel.text = "到"
+        toLabel.textAlignment = .center
+        toLabel.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        clipStartField.widthAnchor.constraint(equalTo: clipEndField.widthAnchor).isActive = true
+        let clipRow = UIStackView(arrangedSubviews: [clipStartField, toLabel, clipEndField])
+        clipRow.axis = .horizontal
+        clipRow.spacing = 8
+        stack.addArrangedSubview(clipRow)
+        stack.addArrangedSubview(buttonRow([
+            makeButton("只循环这一段", action: #selector(applyClip)),
+            makeButton("整段循环", action: #selector(clearClip))
+        ]))
+        return card
+    }
+
+    private func trimSeconds(_ v: Double) -> String {
+        v == v.rounded() ? "\(Int(v))" : "\(v)"
+    }
+
+    @objc private func pickImage() { pickBackground(kind: "image") }
+    @objc private func pickVideo() { pickBackground(kind: "video") }
+
+    private func pickBackground(kind: String) {
+        pickKind = kind
+        let picker = UIImagePickerController()
+        picker.sourceType = .photoLibrary
+        picker.mediaTypes = kind == "video" ? ["public.movie"] : ["public.image"]
+        picker.delegate = self
+        present(picker, animated: true, completion: nil)
+    }
+
+    @objc private func clearBg() {
+        WBAppearance.clearBackground()
+        wbToast("背景清除了")
+    }
+
+    @objc private func applyOnlineBg() {
+        let text = (onlineBgField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { wbToast("先粘贴在线链接"); return }
+        view.endEditing(true)
+        bgStatus.text = "正在下载背景…"
+        WBAppearance.setOnlineBackground(urlString: text) { [weak self] _, msg in
+            self?.refresh()
+            self?.wbToast(msg)
+        }
+    }
+
+    @objc private func dimChanging() {
+        previewBg.applyDim(CGFloat(dimSlider.value))
+        dimValue.text = "\(Int(dimSlider.value / 0.8 * 100))%"
+    }
+
+    @objc private func dimCommitted() {
+        WBAppearance.bgDim = CGFloat(dimSlider.value)
+    }
+
+    @objc private func applyClip() {
+        view.endEditing(true)
+        let start = Double(clipStartField.text ?? "") ?? 0
+        let end = Double(clipEndField.text ?? "") ?? 0
+        if end > 0 && end <= start {
+            wbAlert("起止不对", "结束秒数要比开始秒数大，结束填 0 就是整段循环。")
+            return
+        }
+        WBAppearance.bgClipStart = max(0, start)
+        WBAppearance.bgClipEnd = max(0, end)
+        wbToast(end > 0 ? "背景只循环 \(trimSeconds(start)) 到 \(trimSeconds(end)) 秒"
+                        : "背景整段循环")
+    }
+
+    @objc private func clearClip() {
+        view.endEditing(true)
+        clipStartField.text = ""
+        clipEndField.text = ""
+        WBAppearance.bgClipStart = 0
+        WBAppearance.bgClipEnd = 0
+        wbToast("背景整段循环")
+    }
+
+    // MARK: 声音
+
+    private func makeSoundCard() -> UIView {
+        let (card, stack) = makeCard("声音")
+        let title = UILabel()
+        title.text = "背景声音"
+        title.font = UIFont.systemFont(ofSize: 15)
+        soundSwitch.isOn = !WBAppearance.bgMuted
+        soundSwitch.onTintColor = WBColor.accent
+        soundSwitch.addTarget(self, action: #selector(soundToggled), for: .valueChanged)
+        let spacer = UIView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let switchRow = UIStackView(arrangedSubviews: [title, spacer, soundSwitch])
+        switchRow.axis = .horizontal
+        switchRow.alignment = .center
+        stack.addArrangedSubview(switchRow)
+
+        statusLabel(audioStatus)
+        stack.addArrangedSubview(audioStatus)
+        stack.addArrangedSubview(buttonRow([
+            makeButton("本地选声音", action: #selector(pickAudio)),
+            makeButton("清除单独声音", action: #selector(clearAudio), destructive: true)
+        ]))
+        linkField(onlineAudioField, placeholder: "在线声音链接 https://…")
+        stack.addArrangedSubview(linkRow(onlineAudioField, buttonTitle: "应用",
+                                         action: #selector(applyOnlineAudio)))
+        stack.addArrangedSubview(noteLabel(
+            "画面和声音分开选、自由组合：比如画面放图片，声音放一段视频的声音；"
+            + "不选单独声音时，声音跟背景视频走。"))
+        return card
+    }
+
+    @objc private func soundToggled() {
+        WBAppearance.bgMuted = !soundSwitch.isOn
+        wbToast(soundSwitch.isOn ? "背景声音开了" : "背景静音了")
+    }
+
+    @objc private func pickAudio() {
+        let picker = UIDocumentPickerViewController(
+            documentTypes: ["public.audio", "public.movie"], in: .import)
+        picker.delegate = self
+        present(picker, animated: true, completion: nil)
+    }
+
+    @objc private func clearAudio() {
+        WBAppearance.clearSeparateAudio()
+        wbToast("单独背景声音清除了")
+    }
+
+    @objc private func applyOnlineAudio() {
+        let text = (onlineAudioField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { wbToast("先粘贴在线声音链接"); return }
+        view.endEditing(true)
+        audioStatus.text = "正在下载背景声音…"
+        WBAppearance.setOnlineAudio(urlString: text) { [weak self] _, msg in
+            self?.refresh()
+            self?.wbToast(msg)
+        }
+    }
+
+    // MARK: 字体和字号
+
+    private func makeFontCard() -> UIView {
+        let (card, stack) = makeCard("字体和字号")
+        var rowButtons: [UIButton] = []
+        for (i, choice) in WBAppearance.fontChoices.enumerated() {
+            let b = UIButton(type: .system)
+            b.setTitle(choice.label, for: .normal)
+            b.titleLabel?.font = choice.name.isEmpty
+                ? UIFont.systemFont(ofSize: 15)
+                : (UIFont(name: choice.name, size: 15) ?? UIFont.systemFont(ofSize: 15))
+            b.layer.cornerRadius = 9
+            b.heightAnchor.constraint(equalToConstant: 40).isActive = true
+            b.tag = i
+            b.addTarget(self, action: #selector(fontTapped(_:)), for: .touchUpInside)
+            fontButtons.append(b)
+            rowButtons.append(b)
+            if rowButtons.count == 4 || i == WBAppearance.fontChoices.count - 1 {
+                while rowButtons.count < 4 { rowButtons.append(UIButton()) }
+                stack.addArrangedSubview(buttonRow(rowButtons))
+                rowButtons = []
+            }
+        }
+
+        let sizeTitle = UILabel()
+        sizeTitle.text = "字号"
+        sizeTitle.font = UIFont.systemFont(ofSize: 15)
+        sizeSlider.minimumValue = 14
+        sizeSlider.maximumValue = 22
+        sizeSlider.value = Float(WBAppearance.fontSize)
+        sizeSlider.addTarget(self, action: #selector(sizeChanging), for: .valueChanged)
+        sizeSlider.addTarget(self, action: #selector(sizeCommitted),
+                             for: [.touchUpInside, .touchUpOutside])
+        sizeValue.font = UIFont.systemFont(ofSize: 14)
+        sizeValue.textColor = .darkGray
+        sizeValue.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        sizeValue.textAlignment = .right
+        let sizeRow = UIStackView(arrangedSubviews: [sizeTitle, sizeSlider, sizeValue])
+        sizeRow.axis = .horizontal
+        sizeRow.spacing = 10
+        sizeRow.alignment = .center
+        stack.addArrangedSubview(sizeRow)
+        stack.addArrangedSubview(noteLabel("点字体、拖字号，上面预览和聊天里立刻变。"))
+        return card
+    }
+
+    @objc private func fontTapped(_ sender: UIButton) {
+        WBAppearance.fontName = WBAppearance.fontChoices[sender.tag].name
+    }
+
+    @objc private func sizeChanging() {
+        let size = CGFloat(sizeSlider.value.rounded())
+        sizeValue.text = "\(Int(size))号"
+        previewOther.font = WBAppearance.font(size: size)
+        previewMine.font = WBAppearance.font(size: size)
+    }
+
+    @objc private func sizeCommitted() {
+        WBAppearance.fontSize = CGFloat(sizeSlider.value.rounded())
+    }
+
+    // MARK: 刷新显示
+
+    private func refresh() {
+        if WBAppearance.hasBackground {
+            let kind = WBAppearance.bgKind == "video" ? "视频" : "图片"
+            bgStatus.text = "现在：\(kind)背景（\(WBAppearance.bgSource)）"
+        } else {
+            bgStatus.text = "现在：没设背景"
+        }
+        if WBAppearance.hasSeparateAudio {
+            audioStatus.text = "现在：单独声音（\(WBAppearance.bgAudioSource)），画面静音、播这个声音"
+        } else if WBAppearance.bgKind == "video" && WBAppearance.hasBackground {
+            audioStatus.text = "现在：没单独选声音，声音跟背景视频走"
+        } else {
+            audioStatus.text = "现在：没单独选声音"
+        }
+        soundSwitch.isOn = !WBAppearance.bgMuted
+        if !dimSlider.isTracking {
+            dimSlider.value = Float(WBAppearance.bgDim)
+            dimValue.text = "\(Int(WBAppearance.bgDim / 0.8 * 100))%"
+        }
+        if !sizeSlider.isTracking {
+            sizeSlider.value = Float(WBAppearance.fontSize)
+            sizeValue.text = "\(Int(WBAppearance.fontSize))号"
+        }
+        previewOther.font = WBAppearance.font(size: WBAppearance.fontSize)
+        previewMine.font = WBAppearance.font(size: WBAppearance.fontSize)
+        for (i, b) in fontButtons.enumerated() {
+            let selected = WBAppearance.fontChoices[i].name == WBAppearance.fontName
+            b.backgroundColor = selected ? WBColor.accent
+                : UIColor(red: 0.93, green: 0.96, blue: 0.94, alpha: 1)
+            b.setTitleColor(selected ? .white : WBColor.accent, for: .normal)
+        }
+    }
+
+    // MARK: 选文件回调
+
+    func imagePickerController(_ picker: UIImagePickerController,
+                               didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        picker.dismiss(animated: true, completion: nil)
+        let kind = pickKind
+        pickKind = ""
+        if kind == "video", let url = info[.mediaURL] as? URL {
+            bgStatus.text = "正在设视频背景…"
+            WBAppearance.setLocalBackground(from: url, kind: "video") { [weak self] ok in
+                self?.refresh()
+                self?.wbToast(ok ? "视频背景设好了" : "视频背景没设成，换一个试试")
+            }
+        } else if let image = info[.originalImage] as? UIImage {
+            WBAppearance.setLocalImage(image) { [weak self] ok in
+                self?.refresh()
+                self?.wbToast(ok ? "图片背景设好了" : "图片背景没设成")
+            }
+        } else {
+            wbToast("没选到，背景没改")
+        }
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        pickKind = ""
+        picker.dismiss(animated: true, completion: nil)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController,
+                        didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else { return }
+        audioStatus.text = "正在设背景声音…"
+        WBAppearance.setLocalAudio(from: url) { [weak self] ok in
+            self?.refresh()
+            self?.wbToast(ok ? "背景声音设好了，和画面分开播" : "背景声音没设成，换一个文件试试")
+        }
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        textField.resignFirstResponder()
+        return true
+    }
 }
