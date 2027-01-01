@@ -223,18 +223,10 @@ enum WBAerial {
         NotificationCenter.default.post(name: .wbAerialChanged, object: nil)
     }
 
-    /// 手动换一段 / 播完自动换下一段。expected 是当前正在播的那段下标，
-    /// 预览和聊天页共用一个播放器，只会换一次，不会跳两段。
+    /// 手动换一段：直接让队列跳到已经排好的下一段。
+    /// 自动播放不走这里，AVQueuePlayer 播完自己接下一段。
     static func advance(from expected: Int? = nil) {
-        let list = playlist
-        guard list.count > 1 else { return }
-        if let expected = expected, expected != currentIndex { return }
-        currentIndex = (currentIndex + 1) % list.count
-        // 换段只换播放器里的段，不 bump bgVersion：不然所有背景层
-        // 都会 detach/reattach 重挂一遍，切换瞬间闪一下还卡。
-        // 外观页的当前航拍文字靠 wbAerialChanged 刷新。
-        WBAerialPlayer.shared.loadCurrent()
-        notifyChanged()
+        WBAerialPlayer.shared.next()
     }
 
     // MARK: 拉清单（全量：所有来源一起拉，合并去重）
@@ -341,70 +333,57 @@ enum WBAerial {
     }
 }
 
-/// 航拍共用播放器：预览和聊天页看的是同一个播放器、同一段画面，
-/// 只拉一份流，不费双倍流量，也不会两边播的段对不上。
+/// 航拍共用播放器：就当一个普通视频列表随机播。
 ///
-/// 2027-01-01 老板实测播完一段就卡住：旧版是单段 AVPlayer，播完才
-/// 临时 replaceCurrentItem 去拉下一段，网络一慢就停在最后一帧等缓冲。
-/// 改成 AVQueuePlayer 队列：当前段播着的时候，下一段已经排在队列里
-/// 后台预加载，播完队列自己丝滑接上，不等、不黑、不卡。手动「换一段」
-/// 也是直接跳到预加载好的那段。换段不通知背景层重挂（见 advance）。
+/// 简单做法（2027-01-01 老板定）：全量清单打乱顺序，一次往
+/// AVQueuePlayer 里排当前段 + 后面几段。播完队列自己接下一段，
+/// 手动「换一段」就是 advanceToNextItem 跳到排好的下一段。
+/// 不盯进度、不设定时器、不提前切。队列少了就从随机列表尾部补，
+/// 列表播完重新打乱再排。预览/聊天/搜索/私聊共用这一份，
+/// 页面切换不停播，只有退后台/锁屏/仅 WiFi 没连 WiFi 才停。
 final class WBAerialPlayer {
     static let shared = WBAerialPlayer()
     let player = AVQueuePlayer()
-    private var currentItemRef: AVPlayerItem?
-    private var nextItemRef: AVPlayerItem?
-    private var loadedIndex = -1
-    private var loadedURL = ""
-    private var nextIndex = -1
-    private var nextURL = ""
-    /// 下一段预加载失败时跳过几段再预加载，免得反复拉同一段死的
-    private var nextSkip = 0
-    private var failureCount = 0
-    private var stallWork: DispatchWorkItem?
+    /// 队列里保持几段（当前 + 预排的后面几段），播完自动接力不断货
+    private let queueDepth = 6
+    /// 还没排进队列的随机顺序列表
+    private var order: [WBAerial.Item] = []
+    /// 这一轮随机已经排过/播过的段，清单更新时不把它们又补回来
+    private var seenURLs = Set<String>()
+    /// 队列里的段对应哪条航拍（更新当前地名/下标用）
+    private var queued: [ObjectIdentifier: WBAerial.Item] = [:]
     private var observers: [ObjectIdentifier: [NSObjectProtocol]] = [:]
     private var statusObservations: [ObjectIdentifier: NSKeyValueObservation] = [:]
+    private var currentItemObservation: NSKeyValueObservation?
+    private var stallWork: DispatchWorkItem?
+    private var failureCount = 0
     private(set) var layerCount = 0
 
     private init() {
         player.isMuted = true
+        // 播完自动接队列里的下一段，这就是全部自动切换逻辑
         player.actionAtItemEnd = .advance
         // 航拍文件大，别等攒够缓冲才播，有画面就先动起来
         player.automaticallyWaitsToMinimizeStalling = false
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(resumeIfNeeded),
-            name: UIApplication.willEnterForegroundNotification, object: nil)
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(resumeIfNeeded),
-            name: UIApplication.didBecomeActiveNotification, object: nil)
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(resumeIfNeeded),
-            name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
-        // 保险丝：老板实测播完不切、卡在最后一帧，回 App 还重播同段，
-        // 说明单靠播完通知不可靠。盯着进度，快到结尾就主动切到
-        // 预加载好的下一段；已经播完停住的也立刻切，不重播同段。
-        player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
-            queue: .main) { [weak self] _ in
-            self?.checkNearEnd()
+        for name in [UIApplication.willEnterForegroundNotification,
+                     UIApplication.didBecomeActiveNotification,
+                     UIApplication.protectedDataDidBecomeAvailableNotification] {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(resumeIfNeeded),
+                name: name, object: nil)
         }
-    }
-
-    /// 当前段快播完/已播完就切下一段（预加载好的直接接上）
-    private func checkNearEnd() {
-        guard WBAerial.canPlayNow,
-              UIApplication.shared.applicationState != .background,
-              WBAppearance.bgKind == "aerial",
-              let item = currentItemRef, player.currentItem === item
-        else { return }
-        let duration = item.duration.seconds
-        guard duration.isFinite, duration > 0 else { return }
-        let remaining = duration - item.currentTime().seconds
-        if remaining <= 0.05 {
-            handleEnded(item, index: loadedIndex)
-        } else if remaining <= 0.4, nextItemRef?.status == .readyToPlay {
-            // 下一段已经预加载好，提前零点几秒切，画面无缝接上
-            handleEnded(item, index: loadedIndex)
+        // 队列接力到新一段时，更新当前地名并把队列补满
+        currentItemObservation = player.observe(\.currentItem, options: [.new]) {
+            [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.cleanupFinished()
+                self.syncCurrentIndex()
+                self.ensureQueue()
+                self.armStallWatchdog()
+                self.refreshPlayback()
+                WBAerial.notifyChanged()
+            }
         }
     }
 
@@ -415,129 +394,180 @@ final class WBAerialPlayer {
     }
 
     func unregisterLayer() {
-        // 页面切换不停播：去搜索/设置/私聊航拍接着播，声音画面不断。
-        // 只有退后台/锁屏才停（refreshPlayback 里判断）。
+        // 页面切换不停播：去搜索/设置/私聊航拍接着播。
         layerCount = max(0, layerCount - 1)
     }
 
-    private func makeItem(url: URL) -> AVPlayerItem {
-        let item = AVPlayerItem(url: url)
-        // 预加载时多攒一点，切换瞬间直接有画面、不等缓冲
-        item.preferredForwardBufferDuration = 12
-        return item
-    }
-
+    /// 有队列就接着播（切页面回来不重头），没队列才随机排一队
     func loadCurrent() {
         WBAerial.fetchPlaylistIfNeeded()
-        guard let item = WBAerial.current, let url = URL(string: item.url)
-        else { return }
-        // 已经在播这一段（页面来回切、清单更新校准下标）：不重载，
-        // 只把预加载的下一段对齐
-        if player.currentItem === currentItemRef, loadedURL == item.url {
-            loadedIndex = WBAerial.currentIndex
-            ensureNext()
-            refreshPlayback()
-            return
+        mergeNewPlaylistItems()
+        if player.currentItem == nil {
+            rebuildQueue()
+        } else {
+            ensureQueue()
         }
-        // 手动换一段 / 失败跳段，目标正是预加载好的下一段：
-        // 直接跳过去，画面立刻接上，不重新拉流
-        if let next = nextItemRef, nextURL == item.url,
-           player.items().contains(next) {
-            player.advanceToNextItem()
-            adoptNextAsCurrent()
-            ensureNext()
-            refreshPlayback()
-            return
-        }
-        rebuild(item: item, url: url, index: WBAerial.currentIndex)
-    }
-
-    private func rebuild(item: WBAerial.Item, url: URL, index: Int) {
-        stallWork?.cancel()
-        for id in Array(observers.keys) { removeObservers(id: id) }
-        player.removeAllItems()
-        currentItemRef = nil
-        nextItemRef = nil
-        nextIndex = -1
-        nextURL = ""
-        nextSkip = 0
-        loadedURL = item.url
-        loadedIndex = index
-        let playerItem = makeItem(url: url)
-        currentItemRef = playerItem
-        player.insert(playerItem, after: nil)
-        observe(playerItem, index: index)
-        armStallWatchdog(for: playerItem, index: index)
-        ensureNext()
         refreshPlayback()
     }
 
-    /// 把下一段排进队列预加载。只在有页面在看、且现在能播
-    /// （仅 WiFi 没连 WiFi 时不偷偷费流量预加载）时才排。
-    private func ensureNext() {
-        guard WBAerial.canPlayNow,
+    /// 手动换一段：跳到队列里排好的下一段，立刻播
+    func next() {
+        if player.currentItem == nil {
+            rebuildQueue()
+        } else {
+            ensureQueue()
+            if player.items().count > 1 {
+                player.advanceToNextItem()
+            } else {
+                rebuildQueue()
+            }
+        }
+        cleanupFinished()
+        syncCurrentIndex()
+        ensureQueue()
+        armStallWatchdog()
+        refreshPlayback()
+        WBAerial.notifyChanged()
+    }
+
+    @objc func resumeIfNeeded() {
+        refreshPlayback()
+    }
+
+    func refreshPlayback() {
+        guard WBAppearance.bgKind == "aerial",
               UIApplication.shared.applicationState != .background,
-              let current = currentItemRef,
-              player.currentItem === current else { return }
-        let list = WBAerial.playlist
-        guard list.count > 1 else { return }
-        let ni = (loadedIndex + 1 + nextSkip) % list.count
-        let nItem = list[ni]
-        if let next = nextItemRef, nextIndex == ni, nextURL == nItem.url,
-           player.items().contains(next) {
-            return // 已经预加载对了，不重复排
+              WBAerial.canPlayNow else {
+            player.pause()
+            return
         }
-        if let stale = nextItemRef {
-            removeObservers(id: ObjectIdentifier(stale))
-            player.remove(stale)
-            nextItemRef = nil
+        guard let current = player.currentItem else {
+            rebuildQueue()
+            if player.currentItem != nil { player.play() }
+            return
         }
-        guard let url = URL(string: nItem.url) else { return }
-        let playerItem = makeItem(url: url)
-        guard player.canInsert(playerItem, after: current) else { return }
-        nextItemRef = playerItem
-        nextIndex = ni
-        nextURL = nItem.url
-        player.insert(playerItem, after: current)
-        observe(playerItem, index: ni)
+        // 锁屏/后台期间正好播到尾巴停住的，回来直接接下一段，
+        // 不把同一段从头重播（只在回前台这一刻看一次，不盯梢）
+        let duration = current.duration.seconds
+        if duration.isFinite, duration > 0,
+           current.currentTime().seconds >= duration - 0.05,
+           player.items().count > 1 {
+            next()
+            return
+        }
+        ensureQueue()
+        armStallWatchdog()
+        player.play()
     }
 
-    /// 队列已经切到预加载的那段了，把它认作当前段
-    private func adoptNextAsCurrent() {
-        guard let next = nextItemRef else { return }
-        if let old = currentItemRef, old !== next {
-            removeObservers(id: ObjectIdentifier(old))
-        }
-        currentItemRef = next
-        loadedIndex = nextIndex
-        loadedURL = nextURL
-        WBAerial.currentIndex = loadedIndex
-        nextItemRef = nil
-        nextIndex = -1
-        nextURL = ""
-        nextSkip = 0
+    var isPlaying: Bool { player.rate > 0 }
+
+    // MARK: - 队列
+
+    private func rebuildQueue() {
+        stallWork?.cancel()
+        for id in Array(observers.keys) { removeObservers(id: id) }
+        player.removeAllItems()
+        queued.removeAll()
+        seenURLs.removeAll()
+        order = WBAerial.playlist.shuffled()
         failureCount = 0
-        armStallWatchdog(for: next, index: loadedIndex)
+        ensureQueue()
+        syncCurrentIndex()
+        armStallWatchdog()
     }
 
-    private func observe(_ playerItem: AVPlayerItem, index idx: Int) {
+    /// 清单后来拉到更多段时，把没排过的补进随机列表尾部
+    private func mergeNewPlaylistItems() {
+        let known = Set(order.map { $0.url } + queued.values.map { $0.url })
+        let missing = WBAerial.playlist.filter {
+            !known.contains($0.url) && !seenURLs.contains($0.url)
+        }
+        if !missing.isEmpty {
+            order.append(contentsOf: missing.shuffled())
+        }
+    }
+
+    /// 把队列补到 queueDepth 段；随机列表用完就重新打乱全量再排，
+    /// 避开和队尾同一段连着播两次
+    private func ensureQueue() {
+        let total = WBAerial.playlist.count
+        guard total > 0 else { return }
+        while player.items().count < min(queueDepth, total) {
+            if order.isEmpty {
+                seenURLs = Set(queued.values.map { $0.url })
+                order = WBAerial.playlist.shuffled()
+                if total > 1, let last = player.items().last,
+                   let lastItem = queued[ObjectIdentifier(last)],
+                   order.first?.url == lastItem.url {
+                    order.swapAt(0, 1)
+                }
+            }
+            let item = order.removeFirst()
+            guard let url = URL(string: item.url) else { continue }
+            let playerItem = AVPlayerItem(url: url)
+            // 预排的段多攒一点缓冲，接力瞬间直接有画面
+            playerItem.preferredForwardBufferDuration = 10
+            guard player.canInsert(playerItem, after: player.items().last)
+            else { break }
+            queued[ObjectIdentifier(playerItem)] = item
+            seenURLs.insert(item.url)
+            observe(playerItem)
+            player.insert(playerItem, after: player.items().last)
+        }
+    }
+
+    private func syncCurrentIndex() {
+        guard let current = player.currentItem,
+              let item = queued[ObjectIdentifier(current)],
+              let idx = WBAerial.playlist.firstIndex(where: { $0.url == item.url })
+        else { return }
+        WBAerial.currentIndex = idx
+    }
+
+    /// 播完被队列移走的段，清掉它的观察者
+    private func cleanupFinished() {
+        let alive = Set(player.items().map { ObjectIdentifier($0) })
+        for id in Array(queued.keys) where !alive.contains(id) {
+            removeObservers(id: id)
+            queued[id] = nil
+        }
+    }
+
+    // MARK: - 单段状态
+
+    private func observe(_ playerItem: AVPlayerItem) {
         let id = ObjectIdentifier(playerItem)
         var tokens: [NSObjectProtocol] = []
         tokens.append(NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: playerItem,
             queue: .main) { [weak self] _ in
-            self?.handleEnded(playerItem, index: idx)
+            // 正常情况队列已经自己接上下一段了，这里只补队列补货；
+            // 万一还停在播完这段（队列没接上），手动推它一把
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                guard let self = self else { return }
+                if self.player.currentItem === playerItem,
+                   self.player.items().count > 1 {
+                    self.next()
+                } else {
+                    self.cleanupFinished()
+                    self.syncCurrentIndex()
+                    self.ensureQueue()
+                    self.refreshPlayback()
+                    WBAerial.notifyChanged()
+                }
+            }
         })
         tokens.append(NotificationCenter.default.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime, object: playerItem,
             queue: .main) { [weak self] _ in
-            self?.handleItemFailure(playerItem, index: idx)
+            self?.handleFailure(playerItem)
         })
         tokens.append(NotificationCenter.default.addObserver(
             forName: .AVPlayerItemPlaybackStalled, object: playerItem,
             queue: .main) { [weak self] _ in
-            // 中途缓冲卡住：推一把接着播，别停在那一帧
-            guard let self = self, playerItem === self.currentItemRef,
+            guard let self = self,
+                  playerItem === self.player.currentItem,
                   WBAerial.canPlayNow,
                   WBAppearance.bgKind == "aerial" else { return }
             self.player.play()
@@ -548,15 +578,14 @@ final class WBAerialPlayer {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if item.status == .readyToPlay {
-                    if item === self.currentItemRef {
+                    if item === self.player.currentItem {
                         self.failureCount = 0
                         self.stallWork?.cancel()
                         self.refreshPlayback()
                         WBAerial.notifyChanged()
                     }
-                    // 下一段预加载 ready 了什么都不用做，播完队列自己接
                 } else if item.status == .failed {
-                    self.handleItemFailure(item, index: idx)
+                    self.handleFailure(item)
                 }
             }
         }
@@ -571,107 +600,46 @@ final class WBAerialPlayer {
         statusObservations[id] = nil
     }
 
-    /// 当前段播完：队列里预加载好的下一段直接接上，丝滑切换
-    private func handleEnded(_ playerItem: AVPlayerItem, index idx: Int) {
-        guard playerItem === currentItemRef, idx == loadedIndex else { return }
-        if let next = nextItemRef, player.items().contains(next) {
-            if player.currentItem !== next {
-                player.advanceToNextItem()
-            }
-            adoptNextAsCurrent()
-            ensureNext()
-            refreshPlayback()
-            WBAerial.notifyChanged()
-        } else {
-            // 没预加载上（比如刚切回来），走老路换下一段
-            WBAerial.advance(from: idx)
-        }
-    }
-
-    private func handleItemFailure(_ playerItem: AVPlayerItem, index idx: Int) {
-        if playerItem === nextItemRef {
-            // 下一段预加载就失败了：悄悄换再下一段预加载，
-            // 当前段照常播，不打扰
-            removeObservers(id: ObjectIdentifier(playerItem))
+    /// 一段播不了就跳过它：排在后面的直接移走补一段，
+    /// 正在播的跳到下一段；全都播不了就停，别死循环刷流量
+    private func handleFailure(_ playerItem: AVPlayerItem) {
+        let id = ObjectIdentifier(playerItem)
+        guard queued[id] != nil else { return }
+        if playerItem !== player.currentItem {
+            removeObservers(id: id)
             player.remove(playerItem)
-            nextItemRef = nil
-            nextIndex = -1
-            nextURL = ""
-            nextSkip += 1
-            if nextSkip < WBAerial.playlist.count {
-                ensureNext()
-            }
+            queued[id] = nil
+            ensureQueue()
             return
         }
-        guard playerItem === currentItemRef, idx == loadedIndex else { return }
-        // 当前段播不了就跳下一段；全都播不了就停，别死循环刷流量
         failureCount += 1
         guard failureCount < max(3, WBAerial.playlist.count) else {
             player.pause()
             WBAerial.notifyChanged()
             return
         }
-        if let next = nextItemRef, player.items().contains(next) {
-            player.advanceToNextItem()
-            adoptNextAsCurrent()
-            ensureNext()
-            refreshPlayback()
-            WBAerial.notifyChanged()
-        } else {
-            loadedURL = ""
-            WBAerial.advance(from: idx)
-        }
+        next()
     }
 
-    /// 卡住不报错也不出画面（文件没了/网拉不动）就别死等：
-    /// 15 秒没 ready 自动跳下一段，轮播自己找能播的
-    private func armStallWatchdog(for playerItem: AVPlayerItem, index idx: Int) {
+    /// 当前段 15 秒还不出画面（链接死了/网拉不动）就跳下一段，
+    /// 一次性检查，不是盯梢；暂停状态（锁屏/没 WiFi）不跳
+    private func armStallWatchdog() {
         stallWork?.cancel()
-        if playerItem.status == .readyToPlay { return }
+        guard let current = player.currentItem,
+              current.status != .readyToPlay else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self, playerItem === self.currentItemRef,
-                  self.loadedIndex == idx,
-                  playerItem.status != .readyToPlay,
-                  WBAerial.canPlayNow else { return }
-            self.handleItemFailure(playerItem, index: idx)
+            guard let self = self,
+                  self.player.currentItem === current,
+                  current.status != .readyToPlay,
+                  WBAerial.canPlayNow,
+                  WBAppearance.bgKind == "aerial",
+                  UIApplication.shared.applicationState != .background
+            else { return }
+            self.handleFailure(current)
         }
         stallWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
     }
-
-    @objc func resumeIfNeeded() {
-        refreshPlayback()
-    }
-
-    func refreshPlayback() {
-        // 页面切换不停播（搜索/设置/私聊），退后台才停
-        guard WBAppearance.bgKind == "aerial",
-              UIApplication.shared.applicationState != .background else {
-            player.pause()
-            return
-        }
-        if WBAerial.canPlayNow {
-            if player.currentItem == nil {
-                loadCurrent()
-            } else {
-                // 回前台/解锁时如果当前段已经播完停住，直接切下一段，
-                // 不要 play() 把同一段从头重播
-                let duration = currentItemRef?.duration.seconds ?? 0
-                let now = currentItemRef?.currentTime().seconds ?? 0
-                if duration.isFinite, duration > 0, now >= duration - 0.05,
-                   let item = currentItemRef {
-                    handleEnded(item, index: loadedIndex)
-                    return
-                }
-                ensureNext()
-                player.play()
-            }
-        } else {
-            player.pause()
-        }
-    }
-
-    var isPlaying: Bool { player.rate > 0 }
 }
 
 // MARK: - 外观设置页（按老板确认的设计图）
