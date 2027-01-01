@@ -4,6 +4,8 @@ import UIKit
 class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
     var backgroundSessionCompletionHandler: (() -> Void)?
+    private var needsGestureUnlock = false
+    private var gestureShowing = false
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
@@ -42,6 +44,62 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             self?.showMain()
         }
         window?.rootViewController = login
+    }
+
+    /// 手势解锁页（启动时当根页面用）
+    func showGestureUnlock() {
+        let vc = GestureLockViewController(mode: .unlock)
+        vc.onSuccess = { [weak self] in
+            guard let self = self else { return }
+            if APIClient.shared.requirePassword {
+                self.showLogin()
+            } else {
+                self.showMain()
+            }
+        }
+        vc.onForgot = { [weak self] in
+            self?.forgotGesture()
+        }
+        window?.rootViewController = vc
+    }
+
+    /// 忘了手势：走密码登录，登成功手势自动关掉，不会锁死在外面
+    private func forgotGesture() {
+        let login = LoginViewController()
+        login.onLoggedIn = { [weak self] in
+            WBGestureLock.clear()
+            self?.showMain()
+        }
+        window?.rootViewController = login
+    }
+
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        // 切到后台再回来，要重新画手势（只在已进群聊时）
+        if WBGestureLock.isEnabled, APIClient.shared.isLoggedIn,
+           window?.rootViewController is UINavigationController {
+            needsGestureUnlock = true
+        }
+    }
+
+    func applicationWillEnterForeground(_ application: UIApplication) {
+        guard needsGestureUnlock, !gestureShowing,
+              WBGestureLock.isEnabled, APIClient.shared.isLoggedIn,
+              let root = window?.rootViewController,
+              root is UINavigationController else { return }
+        needsGestureUnlock = false
+        gestureShowing = true
+        var top = root
+        while let presented = top.presentedViewController { top = presented }
+        let vc = GestureLockViewController(mode: .unlock)
+        vc.onSuccess = { [weak self, weak vc] in
+            self?.gestureShowing = false
+            vc?.dismiss(animated: true, completion: nil)
+        }
+        vc.onForgot = { [weak self, weak vc] in
+            self?.gestureShowing = false
+            vc?.dismiss(animated: false) { self?.forgotGesture() }
+        }
+        top.present(vc, animated: false, completion: nil)
     }
 
     @objc private func loggedOut() {
@@ -105,9 +163,12 @@ final class SplashViewController: UIViewController {
         guard !routed else { return }
         routed = true
         guard let appDelegate = UIApplication.shared.delegate as? AppDelegate else { return }
+        // 开了手势且已登录：先画手势。
         // 有 token 且没开「启用登录密码」：直接进群聊。
         // 没 token（首次）或开了密码开关：先去登录页输密码。
-        if APIClient.shared.isLoggedIn && !APIClient.shared.requirePassword {
+        if APIClient.shared.isLoggedIn && WBGestureLock.isEnabled {
+            appDelegate.showGestureUnlock()
+        } else if APIClient.shared.isLoggedIn && !APIClient.shared.requirePassword {
             appDelegate.showMain()
         } else {
             appDelegate.showLogin()
