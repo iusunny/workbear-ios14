@@ -252,6 +252,20 @@ enum WBAppearance {
         get { d.object(forKey: "wb.bgDim") == nil ? 0.25 : CGFloat(d.double(forKey: "wb.bgDim")) }
         set { d.set(Double(newValue), forKey: "wb.bgDim"); notify() }
     }
+    /// 背景视频声音开关，默认静音
+    static var bgMuted: Bool {
+        get { d.object(forKey: "wb.bgMuted") == nil ? true : d.bool(forKey: "wb.bgMuted") }
+        set { d.set(newValue, forKey: "wb.bgMuted"); notify() }
+    }
+    /// 背景视频片段循环起止（秒），end<=start 表示整段循环
+    static var bgClipStart: Double {
+        get { d.double(forKey: "wb.bgClipStart") }
+        set { d.set(newValue, forKey: "wb.bgClipStart"); notify() }
+    }
+    static var bgClipEnd: Double {
+        get { d.double(forKey: "wb.bgClipEnd") }
+        set { d.set(newValue, forKey: "wb.bgClipEnd"); notify() }
+    }
     static var hasBackground: Bool {
         !bgKind.isEmpty && !bgPath.isEmpty
             && FileManager.default.fileExists(atPath: bgPath)
@@ -342,6 +356,7 @@ final class WBChatBackgroundView: UIView {
     private var player: AVPlayer?
     private var playerLayer: AVPlayerLayer?
     private var endObserver: NSObjectProtocol?
+    private var timeObserver: Any?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -377,7 +392,11 @@ final class WBChatBackgroundView: UIView {
             imageView.image = nil
             let item = AVPlayerItem(url: URL(fileURLWithPath: WBAppearance.bgPath))
             let p = AVPlayer(playerItem: item)
-            p.isMuted = true
+            p.isMuted = WBAppearance.bgMuted
+            if !WBAppearance.bgMuted {
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try? AVAudioSession.sharedInstance().setActive(true)
+            }
             p.actionAtItemEnd = .none
             let layer = AVPlayerLayer(player: p)
             layer.videoGravity = .resizeAspectFill
@@ -387,17 +406,36 @@ final class WBChatBackgroundView: UIView {
             playerLayer = layer
             endObserver = NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-                self?.player?.seek(to: .zero)
-                self?.player?.play()
+                self?.seekToClipStart()
             }
-            p.play()
+            // 片段循环：播到选的结束秒就跳回开始秒
+            timeObserver = p.addPeriodicTimeObserver(
+                forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
+                queue: .main) { [weak self] t in
+                let end = WBAppearance.bgClipEnd
+                if end > WBAppearance.bgClipStart, t.seconds >= end {
+                    self?.seekToClipStart()
+                }
+            }
+            seekToClipStart()
         } else {
             imageView.image = UIImage(contentsOfFile: WBAppearance.bgPath)
         }
         bringSubviewToFront(dimView)
     }
 
+    private func seekToClipStart() {
+        guard let player = player else { return }
+        let start = max(0, WBAppearance.bgClipStart)
+        player.seek(to: CMTime(seconds: start, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            self?.player?.play()
+        }
+    }
+
     private func stopVideo() {
+        if let t = timeObserver { player?.removeTimeObserver(t) }
+        timeObserver = nil
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
         endObserver = nil
         player?.pause()
