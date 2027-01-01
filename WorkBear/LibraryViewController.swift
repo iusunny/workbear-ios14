@@ -133,8 +133,12 @@ final class LibraryViewController: UIViewController,
             pageBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             pageBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             pageBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            pageBar.heightAnchor.constraint(
-                equalTo: pageBar.safeAreaLayoutGuide.heightAnchor, constant: 52),
+            // 不能用 height = safeArea.height + 52：safeArea 高度本身随
+            // pageBar 高度变，约束自相矛盾，分页条会撑满下半屏把海报墙
+            // 挤没（2027-01-02 老板截图：2 部在库但啥也不显示）。
+            // 改成按钮底边贴安全区底边，高度由按钮撑出来。
+            prevButton.bottomAnchor.constraint(
+                equalTo: pageBar.safeAreaLayoutGuide.bottomAnchor, constant: -6),
 
             prevButton.leadingAnchor.constraint(equalTo: pageBar.leadingAnchor, constant: 16),
             prevButton.topAnchor.constraint(equalTo: pageBar.topAnchor, constant: 6),
@@ -155,7 +159,7 @@ final class LibraryViewController: UIViewController,
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        if !items.isEmpty { load() }   // 编辑回来刷新海报墙
+        load()   // 编辑回来、群里刚加进来的都要刷新；空库时也要拉，不然加了还显示空
     }
 
     private func updateFilterTitles() {

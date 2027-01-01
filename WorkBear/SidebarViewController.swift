@@ -75,6 +75,10 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
         groupButton.addSubview(groupTitle)
 
         groupSubLabel.font = UIFont.systemFont(ofSize: 12)
+        groupSubLabel.numberOfLines = 1
+        groupSubLabel.lineBreakMode = .byTruncatingTail
+        groupSubLabel.adjustsFontSizeToFitWidth = true
+        groupSubLabel.minimumScaleFactor = 0.8
         groupSubLabel.textColor = UIColor.gray
         groupSubLabel.translatesAutoresizingMaskIntoConstraints = false
         groupButton.addSubview(groupSubLabel)
@@ -115,6 +119,8 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
         let librarySub = UILabel()
         librarySub.text = "影片海报墙"
         librarySub.font = UIFont.systemFont(ofSize: 12)
+        librarySub.numberOfLines = 1
+        librarySub.lineBreakMode = .byTruncatingTail
         librarySub.textColor = UIColor.gray
         librarySub.translatesAutoresizingMaskIntoConstraints = false
         libraryButton.addSubview(librarySub)
@@ -180,7 +186,8 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
                 iconView.heightAnchor.constraint(equalToConstant: 24),
                 label.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 3),
                 label.centerXAnchor.constraint(equalTo: b.centerXAnchor),
-                label.heightAnchor.constraint(equalToConstant: 16)
+                label.heightAnchor.constraint(equalToConstant: 16),
+                label.bottomAnchor.constraint(equalTo: b.bottomAnchor, constant: -4)
             ])
             b.addTarget(self, action: item.action, for: .touchUpInside)
             b.translatesAutoresizingMaskIntoConstraints = false
@@ -230,26 +237,30 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
             libraryButton.heightAnchor.constraint(equalTo: groupButton.heightAnchor),
             libraryButton.widthAnchor.constraint(equalTo: groupButton.widthAnchor),
 
-            libraryIcon.leadingAnchor.constraint(equalTo: libraryButton.leadingAnchor, constant: 14),
+            libraryIcon.leadingAnchor.constraint(equalTo: libraryButton.leadingAnchor, constant: 10),
             libraryIcon.centerYAnchor.constraint(equalTo: libraryButton.centerYAnchor),
             libraryIcon.widthAnchor.constraint(equalToConstant: 30),
             libraryIcon.heightAnchor.constraint(equalToConstant: 30),
 
-            libraryTitle.leadingAnchor.constraint(equalTo: libraryIcon.trailingAnchor, constant: 12),
+            libraryTitle.leadingAnchor.constraint(equalTo: libraryIcon.trailingAnchor, constant: 10),
+            libraryTitle.trailingAnchor.constraint(lessThanOrEqualTo: libraryButton.trailingAnchor, constant: -8),
             libraryTitle.bottomAnchor.constraint(equalTo: libraryButton.centerYAnchor, constant: 1),
 
             librarySub.leadingAnchor.constraint(equalTo: libraryTitle.leadingAnchor),
+            librarySub.trailingAnchor.constraint(lessThanOrEqualTo: libraryButton.trailingAnchor, constant: -8),
             librarySub.topAnchor.constraint(equalTo: libraryTitle.bottomAnchor, constant: 1),
 
-            groupIcon.leadingAnchor.constraint(equalTo: groupButton.leadingAnchor, constant: 14),
+            groupIcon.leadingAnchor.constraint(equalTo: groupButton.leadingAnchor, constant: 10),
             groupIcon.centerYAnchor.constraint(equalTo: groupButton.centerYAnchor),
             groupIcon.widthAnchor.constraint(equalToConstant: 30),
             groupIcon.heightAnchor.constraint(equalToConstant: 30),
 
-            groupTitle.leadingAnchor.constraint(equalTo: groupIcon.trailingAnchor, constant: 12),
+            groupTitle.leadingAnchor.constraint(equalTo: groupIcon.trailingAnchor, constant: 10),
+            groupTitle.trailingAnchor.constraint(lessThanOrEqualTo: groupButton.trailingAnchor, constant: -8),
             groupTitle.bottomAnchor.constraint(equalTo: groupButton.centerYAnchor, constant: 1),
 
             groupSubLabel.leadingAnchor.constraint(equalTo: groupTitle.leadingAnchor),
+            groupSubLabel.trailingAnchor.constraint(lessThanOrEqualTo: groupButton.trailingAnchor, constant: -8),
             groupSubLabel.topAnchor.constraint(equalTo: groupTitle.bottomAnchor, constant: 1),
 
             groupArrow.trailingAnchor.constraint(equalTo: groupButton.trailingAnchor, constant: -14),
@@ -264,8 +275,9 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
 
             bottomBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             bottomBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bottomBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            bottomBar.heightAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.heightAnchor, constant: 62)
+            bottomBar.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            // 高度由按钮撑（按钮底边贴安全区），不用 height=safeArea.height+62
+            // 这种自相矛盾的约束，资源库分页条就是这么撑满下半屏的
         ])
 
         NotificationCenter.default.addObserver(
@@ -281,7 +293,7 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
         let offline = employees.count - online - busy
         groupSubLabel.text = employees.isEmpty
             ? "员工都在群里"
-            : "在线 \(online) · 忙碌 \(busy) · 离线 \(offline)"
+            : "在线\(online) · 忙\(busy)"
     }
 
     @objc private func groupTapped() { onSelectGroup?() }
