@@ -28,6 +28,10 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     private let pageLabel = UILabel()
     private let nameLabel = UILabel()
     private let downloadButton = UIButton(type: .custom)
+    private let saveButton = UIButton(type: .custom)
+    private let rateButton = UIButton(type: .custom)
+    private var chosenRate: Float = 1
+    private var positionTimer: Timer?
     private var pages: [Page] = []
     private var lastLayoutSize: CGSize = .zero
     // 横竖屏切换期间锁住当前页：旋转时 bounds 先变、contentOffset 还是旧值，
@@ -116,6 +120,32 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
             downloadButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
             downloadButton.widthAnchor.constraint(equalToConstant: 48),
             downloadButton.heightAnchor.constraint(equalToConstant: 48)
+        ])
+
+        saveButton.setImage(UIImage(systemName: "square.and.arrow.down"), for: .normal)
+        saveButton.tintColor = .white
+        saveButton.backgroundColor = UIColor.black.withAlphaComponent(0.5)
+        saveButton.layer.cornerRadius = 24
+        saveButton.addTarget(self, action: #selector(saveOriginalTapped), for: .touchUpInside)
+        saveButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(saveButton)
+        rateButton.setTitle("1x", for: .normal)
+        rateButton.setTitleColor(.white, for: .normal)
+        rateButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: 15)
+        rateButton.backgroundColor = UIColor.black.withAlphaComponent(0.5)
+        rateButton.layer.cornerRadius = 24
+        rateButton.addTarget(self, action: #selector(rateTapped), for: .touchUpInside)
+        rateButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(rateButton)
+        NSLayoutConstraint.activate([
+            saveButton.trailingAnchor.constraint(equalTo: downloadButton.leadingAnchor, constant: -12),
+            saveButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
+            saveButton.widthAnchor.constraint(equalToConstant: 48),
+            saveButton.heightAnchor.constraint(equalToConstant: 48),
+            rateButton.trailingAnchor.constraint(equalTo: saveButton.leadingAnchor, constant: -12),
+            rateButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
+            rateButton.widthAnchor.constraint(equalToConstant: 56),
+            rateButton.heightAnchor.constraint(equalToConstant: 48)
         ])
 
         buildPages()
@@ -260,6 +290,9 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
                 zoomScroll.addSubview(imageView)
                 page.imageView = imageView
 
+                let longPress = UILongPressGestureRecognizer(
+                    target: self, action: #selector(imageLongPressed(_:)))
+                zoomScroll.addGestureRecognizer(longPress)
                 let doubleTap = UITapGestureRecognizer(target: self,
                                                        action: #selector(imageDoubleTapped(_:)))
                 doubleTap.numberOfTapsRequired = 2
@@ -428,7 +461,10 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
                             self.pages[index].container.bringSubviewToFront(errorButton)
                         }
                     }
+                    self.resumeIfNeeded(index: index)
                     self.activePlayer?.play()
+                    if self.chosenRate != 1 { self.activePlayer?.rate = self.chosenRate }
+                    self.startPositionTimer(index: index)
                 case .failed:
                     // 带跳警告头播失败（无法完成操作）就去掉自定义头自动重试一次：
                     // AVPlayer 不是浏览器，Serveo 警告页本来就不拦它
@@ -485,6 +521,9 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     }
 
     private func stopPlayback() {
+        savePosition()
+        positionTimer?.invalidate()
+        positionTimer = nil
         statusObservation?.invalidate()
         statusObservation = nil
         rateObservation?.invalidate()
@@ -575,6 +614,8 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
             scrollView.contentOffset = CGPoint(x: w * CGFloat(currentIndex), y: 0)
         }
         view.bringSubviewToFront(downloadButton)
+        view.bringSubviewToFront(saveButton)
+        view.bringSubviewToFront(rateButton)
         view.bringSubviewToFront(pageLabel)
         view.bringSubviewToFront(nameLabel)
     }
@@ -586,6 +627,8 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         if currentIndex < resources.count {
             let r = resources[currentIndex]
             nameLabel.text = r.isLinkExpired ? "链接失效，点中间刷新直链 · " + r.name : r.name
+            saveButton.isHidden = r.mediaKind != "image"
+            rateButton.isHidden = r.mediaKind != "video"
         }
     }
 
@@ -699,6 +742,78 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     @objc private func downloadNotice(_ note: Notification) {
         guard let text = note.object as? String else { return }
         wbToast(text)
+    }
+
+    // MARK: - 倍速 / 续播 / 存原图
+
+    private func positionKey(_ res: WBResource) -> String {
+        return "wb.playPos." + (res.id.isEmpty ? res.url : res.id)
+    }
+    private func savePosition() {
+        guard let idx = activeVideoIndex, idx < resources.count,
+              let player = activePlayer else { return }
+        let t = player.currentTime().seconds
+        if t > 3 {
+            UserDefaults.standard.set(t, forKey: positionKey(resources[idx]))
+        }
+    }
+    private func startPositionTimer(index: Int) {
+        positionTimer?.invalidate()
+        positionTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            self?.savePosition()
+        }
+    }
+    private func resumeIfNeeded(index: Int) {
+        guard index < resources.count, let player = activePlayer,
+              let item = player.currentItem else { return }
+        let saved = UserDefaults.standard.double(forKey: positionKey(resources[index]))
+        let dur = item.duration.seconds
+        if saved > 5, dur.isFinite, dur > 0, saved < dur - 10 {
+            player.seek(to: CMTime(seconds: saved, preferredTimescale: 600))
+            wbToast("接着上次 \(Int(saved/60)):\(String(format: "%02d", Int(saved)%60)) 播")
+        }
+    }
+
+    @objc private func rateTapped() {
+        let rates: [Float] = [1, 1.25, 1.5, 2, 0.5]
+        let i = rates.firstIndex(of: chosenRate) ?? 0
+        chosenRate = rates[(i + 1) % rates.count]
+        rateButton.setTitle(chosenRate == 1 ? "1x" : "\(chosenRate)x", for: .normal)
+        if let player = activePlayer, player.rate > 0 {
+            player.rate = chosenRate
+        }
+        wbToast("倍速 \(chosenRate)x")
+    }
+
+    @objc private func imageLongPressed(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        saveOriginalTapped()
+    }
+
+    @objc private func saveOriginalTapped() {
+        syncCurrentIndex()
+        guard currentIndex < resources.count else { return }
+        let res = resources[currentIndex]
+        guard res.mediaKind == "image" else { return }
+        wbToast("正在下原图…")
+        guard let req = ImageLoader.request(for: res.url) else { return }
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            DispatchQueue.main.async {
+                guard let self = self, let data = data,
+                      let image = UIImage(data: data) else {
+                    self?.wbToast("原图没下下来，链接可能过期了")
+                    return
+                }
+                UIImageWriteToSavedPhotosAlbum(image, self,
+                    #selector(self.imageSaved(_:didFinishSavingWithError:contextInfo:)), nil)
+            }
+        }.resume()
+    }
+
+    @objc private func imageSaved(_ image: UIImage,
+                                  didFinishSavingWithError error: Error?,
+                                  contextInfo: UnsafeMutableRawPointer?) {
+        wbToast(error == nil ? "原图存到相册了" : "没存成：" + (error?.localizedDescription ?? ""))
     }
 
     @objc private func closeTapped() {
