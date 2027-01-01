@@ -310,15 +310,6 @@ struct BoardTask: Decodable {
         source = flexString(c, "source") ?? ""
     }
 
-    var lastActiveText: String {
-        let t = lastActive > 0 ? lastActive : lastSeen
-        if t <= 0 { return "没动静记录" }
-        let sec = Date().timeIntervalSince1970 - t
-        if sec < 90 { return "刚刚活跃" }
-        if sec < 3600 { return "\(Int(sec/60))分钟前活跃" }
-        if sec < 86400 { return "\(Int(sec/3600))小时前活跃" }
-        return "\(Int(sec/86400))天前活跃"
-    }
     var statusText: String {
         switch status.lowercased() {
         case "pending", "todo", "queued", "waiting": return "待办"
