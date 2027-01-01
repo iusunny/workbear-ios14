@@ -578,7 +578,42 @@ final class WBChatBackgroundView: UIView {
         addSubview(imageView)
         dimView.backgroundColor = UIColor.black.withAlphaComponent(WBAppearance.bgDim)
         addSubview(dimView)
+        // 锁屏 / 切后台时 iOS 会暂停 AVPlayer 和单独声音，解锁回前台没人喊它继续播就一直停着。
+        // 监听回前台、变活跃、音频中断结束、解锁后数据可用，回来就自动续播。
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(resumePlayback),
+                       name: UIApplication.willEnterForegroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(resumePlayback),
+                       name: UIApplication.didBecomeActiveNotification, object: nil)
+        nc.addObserver(self, selector: #selector(resumePlayback),
+                       name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        nc.addObserver(self, selector: #selector(audioInterrupted(_:)),
+                       name: AVAudioSession.interruptionNotification, object: nil)
         reload()
+    }
+
+    @objc private func audioInterrupted(_ note: Notification) {
+        guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
+        resumePlayback()
+    }
+
+    /// 解锁 / 回前台后自动续播背景视频和单独声音（只续当前正在用的，不重载、不从头播）
+    @objc private func resumePlayback() {
+        guard window != nil, !isHidden else { return }
+        if !forceMuted, !WBAppearance.bgMuted,
+           WBAppearance.hasBackground || WBAppearance.hasSeparateAudio {
+            try? AVAudioSession.sharedInstance().setCategory(
+                .playback, mode: .default, options: [.mixWithOthers])
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
+        if let player = player, player.rate == 0 {
+            player.play()
+        }
+        if let audioPlayer = audioPlayer, !audioPlayer.isPlaying,
+           !forceMuted, WBAppearance.hasSeparateAudio, !WBAppearance.bgMuted {
+            audioPlayer.play()
+        }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
@@ -740,7 +775,10 @@ final class WBChatBackgroundView: UIView {
         playerLayer = nil
         player = nil
     }
-    deinit { stopVideo() }
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        stopVideo()
+    }
 }
 
 // MARK: - 外观设置页（一页调完，不再一项一个菜单）
