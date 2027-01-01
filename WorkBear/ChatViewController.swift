@@ -563,7 +563,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     /// 这批里有没有员工的新回复（老板自己的、系统、换链通知不算）
     private func hasEmployeeReply(_ list: [Message], after prevLast: Int64) -> Bool {
         return list.contains {
-            !$0.isMine && $0.kind != "system" && $0.kind != "resource_update"
+            !$0.isMine && $0.kind != "system" && $0.kind != "resource_update" && $0.kind != "quota"
                 && (Int64($0.id) ?? 0) > prevLast
         }
     }
@@ -789,6 +789,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             // 只许往前走：翻旧页时 id 更小，不能把长轮询的 since 倒回去
             if let n = Int64(msg.id), n > (Int64(lastSeenId) ?? 0) {
                 lastSeenId = msg.id
+            }
+            if msg.kind == "quota" {
+                continue   // 额度上报只更新边栏，群里不显示（服务器也已过滤，这里兜底）
             }
             if msg.kind == "resource_update" {
                 if let res = msg.resource {

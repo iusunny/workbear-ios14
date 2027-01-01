@@ -112,7 +112,7 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
                 switch result {
                 case .success(let list):
                     // 服务器已按窗口过滤，这里再兜一层，绝不混进别的窗口
-                    self.results = list.filter { $0.channel == self.channel && $0.kind != "resource_update" && $0.kind != "system" }
+                    self.results = list.filter { $0.channel == self.channel && $0.kind != "resource_update" && $0.kind != "system" && $0.kind != "quota" }
                     self.tableView.reloadData()
                     self.emptyLabel.isHidden = !self.results.isEmpty
                     if self.results.isEmpty {

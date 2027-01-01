@@ -45,6 +45,8 @@ struct Employee: Decodable {
     var quotaRefresh: String? = nil      // 额度刷新说明（服务器给啥显示啥）
     var extraTokens: String? = nil       // 额外词元（可能是数字也可能是文字）
     var videoUsedUp: Bool = false        // 本周视频额度用完没
+    var quotaUpdatedTs: Double = 0       // 额度最后上报时间（秒），0=没报过
+    var quotaStale: Bool = true          // 额度是旧数（没报过或超过一天）
     var avatarURL: String? = nil
 
     enum CodingKeys: String, CodingKey {
@@ -54,6 +56,8 @@ struct Employee: Decodable {
         case quotaRefresh = "quota_refresh"
         case extraTokens = "extra_tokens"
         case videoUsedUp = "video_used_up"
+        case quotaUpdatedTs = "quota_updated_ts"
+        case quotaStale = "quota_stale"
         case avatarURL = "avatar_url"
     }
 
@@ -68,6 +72,10 @@ struct Employee: Decodable {
         quotaRefresh = flexString(c, "quota_refresh")
         extraTokens = flexString(c, "extra_tokens")
         videoUsedUp = flexBool(c, "video_used_up") ?? false
+        quotaUpdatedTs = flexDouble(c, "quota_updated_ts") ?? 0
+        quotaStale = flexBool(c, "quota_stale")
+            ?? (quotaUpdatedTs <= 0
+                || Date().timeIntervalSince1970 - quotaUpdatedTs > 86400)
         avatarURL = flexString(c, "avatar_url")
     }
 
@@ -79,6 +87,17 @@ struct Employee: Decodable {
         if sec < 3600 { return "\(Int(sec/60))分钟前活跃" }
         if sec < 86400 { return "\(Int(sec/3600))小时前活跃" }
         return "\(Int(sec/86400))天前活跃"
+    }
+    /// 额度新旧一眼看出来：刚更新 / X前更新 / 旧数
+    var quotaUpdatedText: String {
+        if quotaUpdatedTs <= 0 { return "额度没报过" }
+        let sec = Date().timeIntervalSince1970 - quotaUpdatedTs
+        let age: String
+        if sec < 90 { age = "刚刚更新" }
+        else if sec < 3600 { age = "\(Int(sec/60))分钟前更新" }
+        else if sec < 86400 { age = "\(Int(sec/3600))小时前更新" }
+        else { age = "\(Int(sec/86400))天前更新" }
+        return quotaStale ? "额度旧数·" + age : "额度" + age
     }
     var statusText: String {
         if busy { return "忙碌" }
@@ -203,7 +222,7 @@ struct Message: Decodable {
     var text: String = ""
     var ts: Double = 0
     var channel: String = ""
-    var kind: String = "text"    // text / image / video / file / voice / resource_update / system
+    var kind: String = "text"    // text / image / video / file / voice / link / resource_update / system / quota(隐藏)
     var resourceId: String? = nil
     var resource: WBResource? = nil
     var quoteId: String? = nil

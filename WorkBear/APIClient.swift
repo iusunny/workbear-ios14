@@ -473,6 +473,17 @@ final class APIClient {
         }
     }
 
+    /// 边栏下拉刷新：喊在线员工悄悄查额度隐藏上报，群里不显示。
+    /// 离线员工服务器不喊，边栏保留旧数并标更新时间。
+    func requestQuotaRefresh(completion: @escaping (Result<Void, APIError>) -> Void) {
+        raw(path: "/api/employees/quota-refresh", method: "POST", body: [:]) { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success: completion(.success(()))
+            }
+        }
+    }
+
     func exportAll(completion: @escaping (Result<Data, APIError>) -> Void) {
         raw(path: "/api/export") { result in
             completion(result)
@@ -514,6 +525,20 @@ final class EmployeeStore {
                     self.ownerAvatarURL = pair.1
                     NotificationCenter.default.post(name: .wbEmployeesUpdated, object: nil)
                 }
+            }
+        }
+    }
+
+    /// 边栏下拉：先喊在线员工报额度，再拉边栏；员工报回来要几秒，
+    /// 之后再补拉几次，数自己变新，不用老板再下拉。
+    func refreshQuota() {
+        guard APIClient.shared.isLoggedIn else { return }
+        APIClient.shared.requestQuotaRefresh { [weak self] _ in
+            DispatchQueue.main.async { self?.refresh() }
+        }
+        for delay in [6.0, 15.0, 30.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.refresh()
             }
         }
     }

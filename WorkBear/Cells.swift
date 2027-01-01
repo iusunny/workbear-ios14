@@ -821,9 +821,11 @@ final class EmployeeCell: UITableViewCell {
             parts.append("额外 " + EmployeeCell.shortExtra(extra))
         }
         parts.append(employee.videoUsedUp ? "视频❌已用完" : "视频✅未用完")
+        parts.append(employee.quotaUpdatedText)
         parts.append(employee.lastActiveText)
         extraLabel.text = parts.joined(separator: " · ")
-        extraLabel.textColor = employee.videoUsedUp ? WBColor.danger : UIColor.darkGray
+        extraLabel.textColor = employee.videoUsedUp ? WBColor.danger
+            : (employee.quotaStale ? WBColor.busy : UIColor.darkGray)
     }
 
     /// 额外词元简洁显示："还剩 303亿词元" -> "303亿"；纯数字按亿换算；认不出就去掉啰嗦词

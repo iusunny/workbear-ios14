@@ -247,7 +247,8 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
     }
 
     @objc private func pulledToRefresh(_ sender: UIRefreshControl) {
-        EmployeeStore.shared.refresh()
+        // 下拉不只是重拉旧数：喊在线员工悄悄报新额度，群里不刷屏
+        EmployeeStore.shared.refreshQuota()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
             sender.endRefreshing()
         }
