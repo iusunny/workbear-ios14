@@ -136,8 +136,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             inputContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             inputContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
+        // 输入区底色铺到屏幕最底，安全区下面那条也不露背景视频
         inputBottomConstraint = inputContainer.bottomAnchor.constraint(
-            equalTo: view.safeAreaLayoutGuide.bottomAnchor)
+            equalTo: view.bottomAnchor)
         inputBottomConstraint.isActive = true
 
         NotificationCenter.default.addObserver(
@@ -390,29 +391,29 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             pendingScroll.trailingAnchor.constraint(equalTo: inputContainer.trailingAnchor),
 
             plusButton.leadingAnchor.constraint(equalTo: inputContainer.leadingAnchor, constant: 6),
-            plusButton.bottomAnchor.constraint(equalTo: inputContainer.bottomAnchor, constant: -8),
+            plusButton.bottomAnchor.constraint(equalTo: inputContainer.safeAreaLayoutGuide.bottomAnchor, constant: -8),
             plusButton.widthAnchor.constraint(equalToConstant: 36),
             plusButton.heightAnchor.constraint(equalToConstant: 36),
 
             atButton.leadingAnchor.constraint(equalTo: plusButton.trailingAnchor, constant: isDM ? 0 : 2),
-            atButton.bottomAnchor.constraint(equalTo: inputContainer.bottomAnchor, constant: -8),
+            atButton.bottomAnchor.constraint(equalTo: inputContainer.safeAreaLayoutGuide.bottomAnchor, constant: -8),
             atButton.widthAnchor.constraint(equalToConstant: isDM ? 0 : 32),
             atButton.heightAnchor.constraint(equalToConstant: 36),
 
             micButton.leadingAnchor.constraint(equalTo: atButton.trailingAnchor, constant: 2),
-            micButton.bottomAnchor.constraint(equalTo: inputContainer.bottomAnchor, constant: -8),
+            micButton.bottomAnchor.constraint(equalTo: inputContainer.safeAreaLayoutGuide.bottomAnchor, constant: -8),
             micButton.widthAnchor.constraint(equalToConstant: 36),
             micButton.heightAnchor.constraint(equalToConstant: 36),
 
             sendButton.trailingAnchor.constraint(equalTo: inputContainer.trailingAnchor, constant: -8),
-            sendButton.bottomAnchor.constraint(equalTo: inputContainer.bottomAnchor, constant: -8),
+            sendButton.bottomAnchor.constraint(equalTo: inputContainer.safeAreaLayoutGuide.bottomAnchor, constant: -8),
             sendButton.widthAnchor.constraint(equalToConstant: 58),
             sendButton.heightAnchor.constraint(equalToConstant: 36),
 
             textView.leadingAnchor.constraint(equalTo: micButton.trailingAnchor, constant: 6),
             textView.trailingAnchor.constraint(equalTo: sendButton.leadingAnchor, constant: -6),
             textView.topAnchor.constraint(equalTo: pendingScroll.bottomAnchor, constant: 6),
-            textView.bottomAnchor.constraint(equalTo: inputContainer.bottomAnchor, constant: -8),
+            textView.bottomAnchor.constraint(equalTo: inputContainer.safeAreaLayoutGuide.bottomAnchor, constant: -8),
             textView.heightAnchor.constraint(equalToConstant: 40),
 
             placeholderLabel.leadingAnchor.constraint(equalTo: textView.leadingAnchor, constant: 8),
@@ -602,7 +603,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
               let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double
         else { return }
-        let overlap = max(0, view.bounds.height - frame.origin.y - view.safeAreaInsets.bottom)
+        let overlap = max(0, view.bounds.height - frame.origin.y)
         inputBottomConstraint.constant = -overlap
         UIView.animate(withDuration: duration) {
             self.view.layoutIfNeeded()
