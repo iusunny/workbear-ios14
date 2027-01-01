@@ -835,7 +835,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
                 if finished {
                     self.resumeSeekInFlight = false
                     self.pages[index].spinner?.stopAnimating()
-                    wbToast("接着上次 \(Int(saved/60)):\(String(format: "%02d", Int(saved)%60)) 播")
+                    self.wbToast("接着上次 \(Int(saved/60)):\(String(format: "%02d", Int(saved)%60)) 播")
                     self.playActivePlayer(index: index)
                 } else {
                     self.resumeSeekFallback(index: index)
