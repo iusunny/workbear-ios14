@@ -218,3 +218,192 @@ enum WBVideoLinkResolver {
         return nil
     }
 }
+
+// MARK: - 外观：字号 + 聊天背景（图片/视频，本地/在线）
+
+import AVFoundation
+
+extension Notification.Name {
+    static let wbAppearanceChanged = Notification.Name("wb.appearanceChanged")
+}
+
+enum WBAppearance {
+    private static let d = UserDefaults.standard
+    static var fontSize: CGFloat {
+        get { let v = d.double(forKey: "wb.fontSize"); return v > 0 ? CGFloat(v) : 16 }
+        set { d.set(Double(newValue), forKey: "wb.fontSize"); notify() }
+    }
+    /// 背景类型："" 无 / "image" / "video"
+    static var bgKind: String {
+        get { d.string(forKey: "wb.bgKind") ?? "" }
+        set { d.set(newValue, forKey: "wb.bgKind") }
+    }
+    /// 背景文件本地路径（本地选的复制进来，在线的下载缓存进来，都存 App 里）
+    static var bgPath: String {
+        get { d.string(forKey: "wb.bgPath") ?? "" }
+        set { d.set(newValue, forKey: "wb.bgPath") }
+    }
+    static var bgSource: String {
+        get { d.string(forKey: "wb.bgSource") ?? "" }
+        set { d.set(newValue, forKey: "wb.bgSource") }
+    }
+    /// 背景变暗程度 0-0.8，保证文字看得清
+    static var bgDim: CGFloat {
+        get { d.object(forKey: "wb.bgDim") == nil ? 0.25 : CGFloat(d.double(forKey: "wb.bgDim")) }
+        set { d.set(Double(newValue), forKey: "wb.bgDim"); notify() }
+    }
+    static var hasBackground: Bool {
+        !bgKind.isEmpty && !bgPath.isEmpty
+            && FileManager.default.fileExists(atPath: bgPath)
+    }
+    static func notify() {
+        NotificationCenter.default.post(name: .wbAppearanceChanged, object: nil)
+    }
+    static func clearBackground() {
+        if !bgPath.isEmpty { try? FileManager.default.removeItem(atPath: bgPath) }
+        bgKind = ""; bgPath = ""; bgSource = ""; notify()
+    }
+    private static func bgFileURL(ext: String) -> URL {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return dir.appendingPathComponent("chat-background.\(ext)")
+    }
+    /// 本地图片/视频：复制进 App 存着，原文件删了背景还在
+    static func setLocalBackground(from url: URL, kind: String,
+                                   completion: @escaping (Bool) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ext = url.pathExtension.isEmpty ? (kind == "video" ? "mp4" : "jpg") : url.pathExtension
+            let dest = bgFileURL(ext: ext)
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.copyItem(at: url, to: dest)
+                DispatchQueue.main.async {
+                    bgKind = kind; bgPath = dest.path; bgSource = "本地文件"; notify()
+                    completion(true)
+                }
+            } catch {
+                DispatchQueue.main.async { completion(false) }
+            }
+        }
+    }
+    static func setLocalImage(_ image: UIImage, completion: @escaping (Bool) -> Void) {
+        guard let data = image.jpegData(compressionQuality: 0.9) else { completion(false); return }
+        let dest = bgFileURL(ext: "jpg")
+        do {
+            try data.write(to: dest)
+            bgKind = "image"; bgPath = dest.path; bgSource = "本地图片"; notify()
+            completion(true)
+        } catch { completion(false) }
+    }
+    /// 在线图片/视频链接：下载缓存进 App，不每次打开重新下
+    static func setOnlineBackground(urlString: String,
+                                    completion: @escaping (Bool, String) -> Void) {
+        guard let url = URL(string: urlString), url.host != nil else {
+            completion(false, "链接格式不对"); return
+        }
+        let ext = url.pathExtension.lowercased()
+        let videoExts = ["mp4", "mov", "m4v"]
+        let imageExts = ["jpg", "jpeg", "png", "gif", "webp", "heic"]
+        let kind = videoExts.contains(ext) ? "video" : "image"
+        if !videoExts.contains(ext) && !imageExts.contains(ext) {
+            completion(false, "链接要以 .mp4/.mov 或 .jpg/.png 结尾"); return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 60)
+        req.setValue("serveo-skip-browser-warning", forHTTPHeaderField: "serveo-skip-browser-warning")
+        URLSession.shared.downloadTask(with: req) { tmp, _, error in
+            guard let tmp = tmp, error == nil else {
+                DispatchQueue.main.async { completion(false, "下载失败，链接可能过期了") }
+                return
+            }
+            let dest = bgFileURL(ext: ext.isEmpty ? "jpg" : ext)
+            do {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.moveItem(at: tmp, to: dest)
+                DispatchQueue.main.async {
+                    bgKind = kind; bgPath = dest.path; bgSource = urlString; notify()
+                    completion(true, kind == "video" ? "在线视频背景设好了" : "在线图片背景设好了")
+                }
+            } catch {
+                DispatchQueue.main.async { completion(false, "存背景失败") }
+            }
+        }.resume()
+    }
+}
+
+/// 聊天背景层：图片铺满；视频静音循环，不出声、不挡消息（不吃点击）
+final class WBChatBackgroundView: UIView {
+    private let imageView = UIImageView()
+    private let dimView = UIView()
+    private var player: AVPlayer?
+    private var playerLayer: AVPlayerLayer?
+    private var endObserver: NSObjectProtocol?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = WBColor.chatBackground
+        imageView.contentMode = .scaleAspectFill
+        imageView.clipsToBounds = true
+        addSubview(imageView)
+        dimView.backgroundColor = UIColor.black.withAlphaComponent(WBAppearance.bgDim)
+        addSubview(dimView)
+        reload()
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        imageView.frame = bounds
+        dimView.frame = bounds
+        playerLayer?.frame = bounds
+    }
+
+    func reload() {
+        stopVideo()
+        dimView.backgroundColor = UIColor.black.withAlphaComponent(
+            WBAppearance.hasBackground ? WBAppearance.bgDim : 0)
+        guard WBAppearance.hasBackground else {
+            imageView.image = nil
+            backgroundColor = WBColor.chatBackground
+            return
+        }
+        backgroundColor = .black
+        if WBAppearance.bgKind == "video" {
+            imageView.image = nil
+            let item = AVPlayerItem(url: URL(fileURLWithPath: WBAppearance.bgPath))
+            let p = AVPlayer(playerItem: item)
+            p.isMuted = true
+            p.actionAtItemEnd = .none
+            let layer = AVPlayerLayer(player: p)
+            layer.videoGravity = .resizeAspectFill
+            layer.frame = bounds
+            self.layer.insertSublayer(layer, at: 0)
+            player = p
+            playerLayer = layer
+            endObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                self?.player?.seek(to: .zero)
+                self?.player?.play()
+            }
+            p.play()
+        } else {
+            imageView.image = UIImage(contentsOfFile: WBAppearance.bgPath)
+        }
+        bringSubviewToFront(dimView)
+    }
+
+    private func stopVideo() {
+        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        endObserver = nil
+        player?.pause()
+        playerLayer?.removeFromSuperlayer()
+        playerLayer = nil
+        player = nil
+    }
+    deinit { stopVideo() }
+}
