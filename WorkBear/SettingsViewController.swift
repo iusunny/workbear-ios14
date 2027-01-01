@@ -29,13 +29,14 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
                              placeholder: wbAvatarPlaceholder(name: "我", size: 88))
     }
 
-    func numberOfSections(in tableView: UITableView) -> Int { return 4 }
+    func numberOfSections(in tableView: UITableView) -> Int { return 5 }
 
     func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
         switch section {
         case 0: return "我的头像"
         case 1: return "服务器"
         case 2: return "记录备份"
+        case 3: return "手势解锁"
         default: return "账号"
         }
     }
@@ -44,6 +45,7 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
         switch section {
         case 0: return 1
         case 2: return 1
+        case 4: return 3
         default: return 2
         }
     }
@@ -89,6 +91,25 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
             cell.accessoryType = .disclosureIndicator
         case (3, 0):
             cell.selectionStyle = .none
+            cell.textLabel?.text = "手势解锁"
+            cell.detailTextLabel?.text = "开：打开 App、切后台回来都要画手势；忘了可以走密码登录"
+            cell.detailTextLabel?.textColor = UIColor.gray
+            cell.detailTextLabel?.numberOfLines = 0
+            let toggle = UISwitch()
+            toggle.isOn = WBGestureLock.isEnabled
+            toggle.onTintColor = WBColor.accent
+            toggle.addTarget(self, action: #selector(gestureToggleChanged(_:)),
+                             for: .valueChanged)
+            cell.accessoryView = toggle
+        case (3, 1):
+            cell.textLabel?.text = "修改手势"
+            cell.detailTextLabel?.text = WBGestureLock.isEnabled
+                ? "先画旧手势，再画新的"
+                : "先把上面的手势解锁打开"
+            cell.detailTextLabel?.textColor = UIColor.gray
+            cell.accessoryType = .disclosureIndicator
+        case (4, 0):
+            cell.selectionStyle = .none
             cell.textLabel?.text = "启用登录密码"
             cell.detailTextLabel?.text = "开：每次打开先输密码；关：用已存登录直接进群聊（首次仍要登录一次）"
             cell.detailTextLabel?.textColor = UIColor.gray
@@ -99,6 +120,11 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
             toggle.addTarget(self, action: #selector(passwordToggleChanged(_:)),
                              for: .valueChanged)
             cell.accessoryView = toggle
+        case (4, 1):
+            cell.textLabel?.text = "修改启动密码"
+            cell.detailTextLabel?.text = "改登录用的密码，旧密码作废，这台不用重新登录"
+            cell.detailTextLabel?.textColor = UIColor.gray
+            cell.accessoryType = .disclosureIndicator
         default:
             cell.textLabel?.text = "退出登录"
             cell.textLabel?.textColor = WBColor.danger
@@ -118,6 +144,10 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
         case (2, 0):
             exportRecords()
         case (3, 1):
+            modifyGesture()
+        case (4, 1):
+            changePasswordTapped()
+        case (4, 2):
             confirmLogout()
         default:
             break
@@ -129,6 +159,121 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
         wbToast(toggle.isOn
             ? "已开启：下次打开 App 先输密码"
             : "已关闭：下次打开 App 直接进群聊")
+    }
+
+    // MARK: - 手势解锁
+
+    @objc private func gestureToggleChanged(_ toggle: UISwitch) {
+        if toggle.isOn {
+            let vc = GestureLockViewController(mode: .setup)
+            vc.onSuccess = { [weak self, weak vc] in
+                vc?.dismiss(animated: true) {
+                    self?.tableView.reloadData()
+                    self?.wbToast("手势解锁开好了，下次打开先画手势")
+                }
+            }
+            vc.onCancel = { [weak self, weak vc] in
+                vc?.dismiss(animated: true) { self?.tableView.reloadData() }
+            }
+            present(vc, animated: true, completion: nil)
+        } else {
+            let vc = GestureLockViewController(mode: .verify)
+            vc.onSuccess = { [weak self, weak vc] in
+                WBGestureLock.clear()
+                vc?.dismiss(animated: true) {
+                    self?.tableView.reloadData()
+                    self?.wbToast("手势解锁关了")
+                }
+            }
+            vc.onCancel = { [weak self, weak vc] in
+                vc?.dismiss(animated: true) { self?.tableView.reloadData() }
+            }
+            present(vc, animated: true, completion: nil)
+        }
+    }
+
+    private func modifyGesture() {
+        guard WBGestureLock.isEnabled else {
+            wbToast("先把手势解锁打开")
+            return
+        }
+        let verify = GestureLockViewController(mode: .verify)
+        verify.onCancel = { [weak verify] in
+            verify?.dismiss(animated: true, completion: nil)
+        }
+        verify.onSuccess = { [weak self, weak verify] in
+            verify?.dismiss(animated: true) {
+                guard let self = self else { return }
+                let setup = GestureLockViewController(mode: .setup)
+                setup.onSuccess = { [weak self, weak setup] in
+                    setup?.dismiss(animated: true) {
+                        self?.tableView.reloadData()
+                        self?.wbToast("新手势设好了")
+                    }
+                }
+                setup.onCancel = { [weak setup] in
+                    setup?.dismiss(animated: true, completion: nil)
+                }
+                self.present(setup, animated: true, completion: nil)
+            }
+        }
+        present(verify, animated: true, completion: nil)
+    }
+
+    // MARK: - 修改启动密码
+
+    private func changePasswordTapped() {
+        let alert = UIAlertController(
+            title: "修改启动密码",
+            message: "输旧密码，再输新密码。新密码至少 4 位。",
+            preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = "旧密码"
+            field.isSecureTextEntry = true
+        }
+        alert.addTextField { field in
+            field.placeholder = "新密码"
+            field.isSecureTextEntry = true
+        }
+        alert.addTextField { field in
+            field.placeholder = "再输一遍新密码"
+            field.isSecureTextEntry = true
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        alert.addAction(UIAlertAction(title: "改密码", style: .default) { [weak self, weak alert] _ in
+            guard let self = self, let fields = alert?.textFields, fields.count == 3 else { return }
+            let oldPw = fields[0].text ?? ""
+            let newPw = fields[1].text ?? ""
+            let again = fields[2].text ?? ""
+            if oldPw.isEmpty {
+                self.wbAlert("没改成", "旧密码还没输")
+                return
+            }
+            if newPw.count < 4 {
+                self.wbAlert("没改成", "新密码太短了，至少 4 位")
+                return
+            }
+            if newPw != again {
+                self.wbAlert("没改成", "两遍新密码不一样")
+                return
+            }
+            if newPw == oldPw {
+                self.wbAlert("没改成", "新密码跟旧的一样，不用改")
+                return
+            }
+            self.wbToast("正在改密码…")
+            APIClient.shared.changePassword(oldPassword: oldPw, newPassword: newPw) { result in
+                DispatchQueue.main.async {
+                    switch result {
+                    case .success:
+                        self.wbToast("启动密码改好了，下次用新密码")
+                    case .failure(let e):
+                        self.wbAlert("没改成", e.message)
+                    }
+                }
+            }
+        })
+        present(alert, animated: true, completion: nil)
     }
 
     private func saveServer() {
