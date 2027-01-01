@@ -87,6 +87,9 @@ final class MainViewController: UIViewController {
                                         title: employee.name, isDM: true)
             self.navigationController?.pushViewController(dm, animated: true)
         }
+        sidebar.onSelectLibrary = { [weak self] in
+            self?.pushFromSidebar(LibraryViewController())
+        }
         sidebar.onSelectDownloads = { [weak self] in
             self?.pushFromSidebar(DownloadsViewController())
         }

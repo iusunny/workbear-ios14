@@ -29,6 +29,7 @@
 		AA0000000000000000000020 /* GestureLock.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000023 /* GestureLock.swift */; };
 		AA0000000000000000000024 /* FavoritesViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000024 /* FavoritesViewController.swift */; };
 		AA0000000000000000000025 /* AppearanceSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000025 /* AppearanceSettings.swift */; };
+		AA0000000000000000000026 /* LibraryViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000026 /* LibraryViewController.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -56,6 +57,7 @@
 		BB0000000000000000000023 /* GestureLock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GestureLock.swift; sourceTree = "<group>"; };
 		BB0000000000000000000024 /* FavoritesViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoritesViewController.swift; sourceTree = "<group>"; };
 		BB0000000000000000000025 /* AppearanceSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSettings.swift; sourceTree = "<group>"; };
+		BB0000000000000000000026 /* LibraryViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryViewController.swift; sourceTree = "<group>"; };
 		BB0000000000000000000022 /* WorkBear.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WorkBear.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -101,6 +103,7 @@
 				BB0000000000000000000023 /* GestureLock.swift */,
 				BB0000000000000000000024 /* FavoritesViewController.swift */,
 				BB0000000000000000000025 /* AppearanceSettings.swift */,
+				BB0000000000000000000026 /* LibraryViewController.swift */,
 				BB0000000000000000000018 /* Assets.xcassets */,
 				BB0000000000000000000019 /* LaunchScreen.storyboard */,
 				BB0000000000000000000020 /* Info.plist */,
@@ -207,6 +210,7 @@
 				AA0000000000000000000020 /* GestureLock.swift in Sources */,
 				AA0000000000000000000024 /* FavoritesViewController.swift in Sources */,
 				AA0000000000000000000025 /* AppearanceSettings.swift in Sources */,
+				AA0000000000000000000026 /* LibraryViewController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

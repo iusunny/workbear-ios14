@@ -1063,6 +1063,25 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             self.textView.becomeFirstResponder()
         })
         }
+        if let res = msg.resource, res.mediaKind == "video", !res.isLegacy {
+            // 群里长按视频卡手动加进资源库（历史影片补收、员工漏打标记时用）
+            sheet.addAction(UIAlertAction(
+                title: res.inLibrary ? "已在资源库" : "加进资源库",
+                style: .default) { [weak self] _ in
+                guard !res.inLibrary else { return }
+                APIClient.shared.updateLibrary(id: res.id, inLibrary: true,
+                                               title: res.displayTitle) { result in
+                    DispatchQueue.main.async {
+                        switch result {
+                        case .success:
+                            self?.wbToast("加进资源库了，边栏顶部「资源库」里看")
+                        case .failure(let e):
+                            self?.wbAlert("没加成", e.message)
+                        }
+                    }
+                }
+            })
+        }
         if msg.resource?.mediaKind == "voice" {
             sheet.addAction(UIAlertAction(
                 title: msg.transcript.isEmpty ? "语音转文字" : "重新转文字",

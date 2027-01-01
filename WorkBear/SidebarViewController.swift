@@ -6,6 +6,7 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
     UIImagePickerControllerDelegate, UINavigationControllerDelegate {
 
     var onSelectGroup: (() -> Void)?
+    var onSelectLibrary: (() -> Void)?
     var onSelectEmployee: ((Employee) -> Void)?
     var onSelectDownloads: (() -> Void)?
     var onSelectFavorites: (() -> Void)?
@@ -82,7 +83,41 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
         groupArrow.tintColor = UIColor.lightGray
         groupArrow.contentMode = .scaleAspectFit
         groupArrow.translatesAutoresizingMaskIntoConstraints = false
+        groupArrow.isHidden = true   // 群聊只占一半宽，箭头挤掉标题，不显示
         groupButton.addSubview(groupArrow)
+
+        // 资源库入口：边栏顶部和群聊一排，两边各占一半（老板定）
+        let libraryButton = UIButton(type: .system)
+        libraryButton.backgroundColor = .white
+        libraryButton.layer.cornerRadius = 12
+        libraryButton.layer.shadowColor = UIColor.black.cgColor
+        libraryButton.layer.shadowOpacity = 0.08
+        libraryButton.layer.shadowOffset = CGSize(width: 0, height: 1)
+        libraryButton.layer.shadowRadius = 3
+        libraryButton.translatesAutoresizingMaskIntoConstraints = false
+        libraryButton.addTarget(self, action: #selector(libraryTapped), for: .touchUpInside)
+        view.addSubview(libraryButton)
+
+        let libraryIcon = UIImageView(image: UIImage(systemName: "film.fill")
+            ?? UIImage(systemName: "play.rectangle.fill"))
+        libraryIcon.tintColor = WBColor.accent
+        libraryIcon.contentMode = .scaleAspectFit
+        libraryIcon.translatesAutoresizingMaskIntoConstraints = false
+        libraryButton.addSubview(libraryIcon)
+
+        let libraryTitle = UILabel()
+        libraryTitle.text = "资源库"
+        libraryTitle.font = UIFont.boldSystemFont(ofSize: 18)
+        libraryTitle.textColor = .black
+        libraryTitle.translatesAutoresizingMaskIntoConstraints = false
+        libraryButton.addSubview(libraryTitle)
+
+        let librarySub = UILabel()
+        librarySub.text = "影片海报墙"
+        librarySub.font = UIFont.systemFont(ofSize: 12)
+        librarySub.textColor = UIColor.gray
+        librarySub.translatesAutoresizingMaskIntoConstraints = false
+        libraryButton.addSubview(librarySub)
 
         // ---- 中间：员工卡片往下滑 ----
         tableView.dataSource = self
@@ -187,8 +222,24 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
 
             groupButton.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 10),
             groupButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            groupButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
             groupButton.heightAnchor.constraint(equalToConstant: 52),
+
+            libraryButton.topAnchor.constraint(equalTo: groupButton.topAnchor),
+            libraryButton.leadingAnchor.constraint(equalTo: groupButton.trailingAnchor, constant: 8),
+            libraryButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            libraryButton.heightAnchor.constraint(equalTo: groupButton.heightAnchor),
+            libraryButton.widthAnchor.constraint(equalTo: groupButton.widthAnchor),
+
+            libraryIcon.leadingAnchor.constraint(equalTo: libraryButton.leadingAnchor, constant: 14),
+            libraryIcon.centerYAnchor.constraint(equalTo: libraryButton.centerYAnchor),
+            libraryIcon.widthAnchor.constraint(equalToConstant: 30),
+            libraryIcon.heightAnchor.constraint(equalToConstant: 30),
+
+            libraryTitle.leadingAnchor.constraint(equalTo: libraryIcon.trailingAnchor, constant: 12),
+            libraryTitle.bottomAnchor.constraint(equalTo: libraryButton.centerYAnchor, constant: 1),
+
+            librarySub.leadingAnchor.constraint(equalTo: libraryTitle.leadingAnchor),
+            librarySub.topAnchor.constraint(equalTo: libraryTitle.bottomAnchor, constant: 1),
 
             groupIcon.leadingAnchor.constraint(equalTo: groupButton.leadingAnchor, constant: 14),
             groupIcon.centerYAnchor.constraint(equalTo: groupButton.centerYAnchor),
@@ -234,6 +285,7 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
     }
 
     @objc private func groupTapped() { onSelectGroup?() }
+    @objc private func libraryTapped() { onSelectLibrary?() }
     @objc private func downloadsTapped() { onSelectDownloads?() }
     @objc private func favoritesTapped() { onSelectFavorites?() }
     @objc private func boardTapped() { onSelectBoard?() }

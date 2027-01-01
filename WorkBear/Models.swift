@@ -120,6 +120,34 @@ struct WBResource: Decodable {
     var pageUrl: String? = nil   // 网上视频页原地址（现抓直链播，失败再现抓）
     var expiresAt: Double? = nil // 直链过期时间（expires_at，秒或毫秒都认）
     var isLegacy: Bool { id.hasPrefix("legacy-") }
+    // 资源库字段（服务器 in_library/title/studio/category/duration_sec/cover_url/lib_date_ts）
+    var inLibrary: Bool = false
+    var title: String = ""
+    var studio: String = ""
+    var category: String = ""
+    var durationSec: Double? = nil
+    var coverUrl: String? = nil
+    var libDateTs: Double = 0
+    var displayTitle: String { title.isEmpty ? name : title }
+    var posterUrl: String? {
+        if let c = coverUrl, !c.isEmpty { return c }
+        return thumbUrl
+    }
+    /// 封面上显示的片子时间：92:57 / 1:32:57，没时长就不显示
+    var durationText: String {
+        guard let d = durationSec, d > 0 else { return "" }
+        let total = Int(d.rounded())
+        let h = total / 3600, m = (total % 3600) / 60, sec = total % 60
+        if h > 0 { return String(format: "%d:%02d:%02d", h, m, sec) }
+        return String(format: "%d:%02d", m, sec)
+    }
+    var libDateText: String {
+        let t = libDateTs > 0 ? libDateTs : 0
+        if t <= 0 { return "" }
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date(timeIntervalSince1970: t))
+    }
 
     /// expires_at 归一成秒。服务器没给就 nil。
     var expiresAtSeconds: Double? {
@@ -147,6 +175,13 @@ struct WBResource: Decodable {
         mime = flexString(c, "mime")
         expired = flexBool(c, "expired") ?? false
         thumbUrl = flexString(c, "thumb_url")
+        inLibrary = flexBool(c, "in_library") ?? false
+        title = flexString(c, "title") ?? ""
+        studio = flexString(c, "studio") ?? ""
+        category = flexString(c, "category") ?? ""
+        durationSec = flexDouble(c, "duration_sec")
+        coverUrl = flexString(c, "cover_url")
+        libDateTs = flexDouble(c, "lib_date_ts") ?? flexDouble(c, "ts") ?? 0
         pageUrl = nil
         expiresAt = flexDouble(c, "expires_at")
         if expiresAt == nil, let s = flexString(c, "expires_at"), !s.isEmpty {
@@ -401,6 +436,25 @@ struct ResourceCreateResponse: Decodable {
     }
 }
 
+
+struct LibraryResponse: Decodable {
+    var items: [WBResource] = []
+    var total: Int = 0
+    var page: Int = 1
+    var pages: Int = 1
+    var studios: [String] = []
+    var categories: [String] = []
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: FlexKey.self)
+        items = (try? c.decode([WBResource].self, forKey: FlexKey(stringValue: "items")!)) ?? []
+        total = Int(flexDouble(c, "total") ?? 0)
+        page = max(1, Int(flexDouble(c, "page") ?? 1))
+        pages = max(1, Int(flexDouble(c, "pages") ?? 1))
+        studios = (try? c.decode([String].self, forKey: FlexKey(stringValue: "studios")!)) ?? []
+        categories = (try? c.decode([String].self, forKey: FlexKey(stringValue: "categories")!)) ?? []
+    }
+}
 
 // MARK: - 历史消息链接解析（【大图】/直链 mp4/png 等）
 

@@ -495,6 +495,64 @@ final class APIClient {
         }
     }
 
+    // MARK: - 资源库（海报墙，只收登记带标记的成人影片）
+
+    func fetchLibrary(query: String, studio: String, category: String,
+                      dateRange: String, sortOld: Bool, page: Int,
+                      completion: @escaping (Result<LibraryResponse, APIError>) -> Void) {
+        var q: [String: String] = ["page": String(page), "per_page": "15",
+                                   "sort": sortOld ? "old" : "new"]
+        if !query.isEmpty { q["q"] = query }
+        if !studio.isEmpty { q["studio"] = studio }
+        if !category.isEmpty { q["category"] = category }
+        // 日期筛选：近7天/近30天/近90天，服务器认时间戳
+        let days: Double = dateRange == "近7天" ? 7 : dateRange == "近30天" ? 30
+            : dateRange == "近90天" ? 90 : 0
+        if days > 0 {
+            q["from"] = String(Date().timeIntervalSince1970 - days * 86400)
+        }
+        raw(path: "/api/library", query: q) { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success(let data):
+                if let r = self.decode(LibraryResponse.self, from: data) {
+                    completion(.success(r))
+                } else {
+                    completion(.failure(.decode))
+                }
+            }
+        }
+    }
+
+    /// 铅笔编辑 / 群里长按加进资源库。coverURL 给了就是老板自己换的封面，
+    /// 服务器记手动封面，以后换链新封面不覆盖。
+    func updateLibrary(id: String, inLibrary: Bool? = nil, title: String? = nil,
+                       studio: String? = nil, category: String? = nil,
+                       durationSec: Double? = nil, dateTs: Double? = nil,
+                       coverURL: String? = nil,
+                       completion: @escaping (Result<WBResource, APIError>) -> Void) {
+        var body: [String: Any] = ["id": Int(id) ?? id]
+        if let v = inLibrary { body["in_library"] = v }
+        if let v = title { body["title"] = v }
+        if let v = studio { body["studio"] = v }
+        if let v = category { body["category"] = v }
+        if let v = durationSec { body["duration_sec"] = v }
+        if let v = dateTs { body["lib_date_ts"] = v }
+        if let v = coverURL { body["cover_url"] = v }
+        raw(path: "/api/library/update", method: "POST", body: body) { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success(let data):
+                if let r = self.decode(ResourceCreateResponse.self, from: data),
+                   let res = r.resource {
+                    completion(.success(res))
+                } else {
+                    completion(.failure(.decode))
+                }
+            }
+        }
+    }
+
     func exportAll(completion: @escaping (Result<Data, APIError>) -> Void) {
         raw(path: "/api/export") { result in
             completion(result)

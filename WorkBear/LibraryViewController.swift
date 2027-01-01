@@ -1,0 +1,656 @@
+import UIKit
+
+/// 资源库：电影网站式海报墙，一页 15 个（3 列 × 5 行），上一页/下一页，
+/// 搜索标题，筛选日期/片商/分类，封面上显示片子时长，铅笔编辑
+/// 封面（相册自己换）/标题/分类/片商/日期。
+/// 只收群里成员登记时带 in_library 标记的成人影片，普通视频不进库。
+/// 点海报走现有播放器：隧道直链播、能拖进度、能下载，链接失效走
+/// 现有换链逻辑（一分钟催办、原位换链），资源库里接着播。
+final class LibraryViewController: UIViewController,
+    UICollectionViewDataSource, UICollectionViewDelegateFlowLayout,
+    UISearchBarDelegate {
+
+    private let searchBar = UISearchBar()
+    private let dateButton = UIButton(type: .system)
+    private let studioButton = UIButton(type: .system)
+    private let categoryButton = UIButton(type: .system)
+    private var collectionView: UICollectionView!
+    private let emptyLabel = UILabel()
+    private let prevButton = UIButton(type: .system)
+    private let nextButton = UIButton(type: .system)
+    private let pageLabel = UILabel()
+
+    private var items: [WBResource] = []
+    private var page = 1
+    private var pages = 1
+    private var total = 0
+    private var query = ""
+    private var studio = ""
+    private var category = ""
+    private var dateRange = ""        // "" / 近7天 / 近30天 / 近90天
+    private var sortOld = false
+    private var studios: [String] = []
+    private var categories: [String] = []
+    private var loading = false
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "资源库"
+        view.backgroundColor = UIColor(red: 0.97, green: 0.97, blue: 0.97, alpha: 1)
+
+        searchBar.placeholder = "搜索标题"
+        searchBar.delegate = self
+        searchBar.returnKeyType = .search
+        searchBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(searchBar)
+
+        let filterRow = UIStackView(arrangedSubviews: [dateButton, studioButton, categoryButton])
+        filterRow.axis = .horizontal
+        filterRow.distribution = .fillEqually
+        filterRow.spacing = 8
+        filterRow.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(filterRow)
+        for (btn, action) in [(dateButton, #selector(dateTapped)),
+                              (studioButton, #selector(studioTapped)),
+                              (categoryButton, #selector(categoryTapped))] {
+            btn.backgroundColor = .white
+            btn.layer.cornerRadius = 8
+            btn.titleLabel?.font = UIFont.systemFont(ofSize: 14)
+            btn.setTitleColor(UIColor.darkGray, for: .normal)
+            btn.addTarget(self, action: action, for: .touchUpInside)
+        }
+        updateFilterTitles()
+
+        let layout = UICollectionViewFlowLayout()
+        layout.minimumInteritemSpacing = 8
+        layout.minimumLineSpacing = 12
+        layout.sectionInset = UIEdgeInsets(top: 10, left: 12, right: 12, bottom: 10)
+        collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
+        collectionView.backgroundColor = .clear
+        collectionView.dataSource = self
+        collectionView.delegate = self
+        collectionView.register(LibraryPosterCell.self,
+                                forCellWithReuseIdentifier: LibraryPosterCell.reuseId)
+        collectionView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(collectionView)
+
+        emptyLabel.text = "资源库还没有影片\n员工发成人影片登记带标记会自动进库\n群里长按视频卡也能加进来"
+        emptyLabel.numberOfLines = 0
+        emptyLabel.textAlignment = .center
+        emptyLabel.font = UIFont.systemFont(ofSize: 15)
+        emptyLabel.textColor = UIColor.gray
+        emptyLabel.isHidden = true
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(emptyLabel)
+
+        // 分页：一页 15 个，上一页 / 第几页共几页 / 下一页
+        let pageBar = UIView()
+        pageBar.backgroundColor = .white
+        pageBar.layer.shadowColor = UIColor.black.cgColor
+        pageBar.layer.shadowOpacity = 0.08
+        pageBar.layer.shadowOffset = CGSize(width: 0, height: -1)
+        pageBar.layer.shadowRadius = 3
+        pageBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(pageBar)
+
+        prevButton.setTitle("上一页", for: .normal)
+        nextButton.setTitle("下一页", for: .normal)
+        for btn in [prevButton, nextButton] {
+            btn.titleLabel?.font = UIFont.boldSystemFont(ofSize: 16)
+            btn.setTitleColor(WBColor.accent, for: .normal)
+            btn.setTitleColor(UIColor.lightGray, for: .disabled)
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            pageBar.addSubview(btn)
+        }
+        prevButton.addTarget(self, action: #selector(prevTapped), for: .touchUpInside)
+        nextButton.addTarget(self, action: #selector(nextTapped), for: .touchUpInside)
+        pageLabel.font = UIFont.systemFont(ofSize: 15)
+        pageLabel.textColor = UIColor.darkGray
+        pageLabel.textAlignment = .center
+        pageLabel.translatesAutoresizingMaskIntoConstraints = false
+        pageBar.addSubview(pageLabel)
+
+        NSLayoutConstraint.activate([
+            searchBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            searchBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            searchBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            filterRow.topAnchor.constraint(equalTo: searchBar.bottomAnchor, constant: 6),
+            filterRow.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            filterRow.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            filterRow.heightAnchor.constraint(equalToConstant: 36),
+
+            collectionView.topAnchor.constraint(equalTo: filterRow.bottomAnchor, constant: 4),
+            collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            collectionView.bottomAnchor.constraint(equalTo: pageBar.topAnchor),
+
+            emptyLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: collectionView.centerYAnchor),
+            emptyLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 30),
+            emptyLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -30),
+
+            pageBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            pageBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            pageBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            pageBar.heightAnchor.constraint(
+                equalTo: pageBar.safeAreaLayoutGuide.heightAnchor, constant: 52),
+
+            prevButton.leadingAnchor.constraint(equalTo: pageBar.leadingAnchor, constant: 16),
+            prevButton.topAnchor.constraint(equalTo: pageBar.topAnchor, constant: 6),
+            prevButton.heightAnchor.constraint(equalToConstant: 40),
+            prevButton.widthAnchor.constraint(equalToConstant: 80),
+
+            nextButton.trailingAnchor.constraint(equalTo: pageBar.trailingAnchor, constant: -16),
+            nextButton.topAnchor.constraint(equalTo: pageBar.topAnchor, constant: 6),
+            nextButton.heightAnchor.constraint(equalToConstant: 40),
+            nextButton.widthAnchor.constraint(equalToConstant: 80),
+
+            pageLabel.centerXAnchor.constraint(equalTo: pageBar.centerXAnchor),
+            pageLabel.centerYAnchor.constraint(equalTo: prevButton.centerYAnchor)
+        ])
+
+        load()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if !items.isEmpty { load() }   // 编辑回来刷新海报墙
+    }
+
+    private func updateFilterTitles() {
+        let dateText = sortOld ? "旧到新" : (dateRange.isEmpty ? "日期" : dateRange)
+        dateButton.setTitle(dateText + " ▾", for: .normal)
+        studioButton.setTitle((studio.isEmpty ? "片商" : studio) + " ▾", for: .normal)
+        categoryButton.setTitle((category.isEmpty ? "分类" : category) + " ▾", for: .normal)
+    }
+
+    private func load() {
+        if loading { return }
+        loading = true
+        APIClient.shared.fetchLibrary(query: query, studio: studio, category: category,
+                                      dateRange: dateRange, sortOld: sortOld, page: page) {
+            [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.loading = false
+                switch result {
+                case .success(let r):
+                    self.items = r.items
+                    self.total = r.total
+                    self.page = r.page
+                    self.pages = r.pages
+                    if !r.studios.isEmpty { self.studios = r.studios }
+                    if !r.categories.isEmpty { self.categories = r.categories }
+                    self.collectionView.reloadData()
+                    self.collectionView.setContentOffset(.zero, animated: false)
+                    self.emptyLabel.isHidden = !r.items.isEmpty
+                    self.pageLabel.text = "第\(r.page)页 / 共\(r.pages)页（\(r.total)部）"
+                    self.prevButton.isEnabled = r.page > 1
+                    self.nextButton.isEnabled = r.page < r.pages
+                case .failure(let e):
+                    self.wbAlert("资源库没拉到", e.message)
+                }
+            }
+        }
+    }
+
+    @objc private func prevTapped() {
+        if page > 1 { page -= 1; load() }
+    }
+
+    @objc private func nextTapped() {
+        if page < pages { page += 1; load() }
+    }
+
+    // MARK: - 搜索 / 筛选
+
+    func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+        query = (searchBar.text ?? "").trimmingCharacters(in: .whitespaces)
+        page = 1
+        searchBar.resignFirstResponder()
+        load()
+    }
+
+    func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
+        if searchText.isEmpty && !query.isEmpty {
+            query = ""
+            page = 1
+            load()
+        }
+    }
+
+    private func pickOption(title: String, options: [String], source: UIView,
+                            choose: @escaping (String) -> Void) {
+        let sheet = UIAlertController(title: title, message: nil, preferredStyle: .actionSheet)
+        for opt in options {
+            sheet.addAction(UIAlertAction(title: opt, style: .default) { _ in choose(opt) })
+        }
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = source
+            pop.sourceRect = source.bounds
+        }
+        present(sheet, animated: true, completion: nil)
+    }
+
+    @objc private func dateTapped() {
+        pickOption(title: "日期", options: ["全部日期（新到旧）", "近7天", "近30天", "近90天", "旧到新"],
+                   source: dateButton) { [weak self] opt in
+            guard let self = self else { return }
+            self.sortOld = (opt == "旧到新")
+            self.dateRange = opt.hasPrefix("近") ? opt : ""
+            self.page = 1
+            self.updateFilterTitles()
+            self.load()
+        }
+    }
+
+    @objc private func studioTapped() {
+        pickOption(title: "片商", options: ["全部片商"] + studios,
+                   source: studioButton) { [weak self] opt in
+            guard let self = self else { return }
+            self.studio = opt == "全部片商" ? "" : opt
+            self.page = 1
+            self.updateFilterTitles()
+            self.load()
+        }
+    }
+
+    @objc private func categoryTapped() {
+        pickOption(title: "分类", options: ["全部分类"] + categories,
+                   source: categoryButton) { [weak self] opt in
+            guard let self = self else { return }
+            self.category = opt == "全部分类" ? "" : opt
+            self.page = 1
+            self.updateFilterTitles()
+            self.load()
+        }
+    }
+
+    // MARK: - 海报墙
+
+    func collectionView(_ collectionView: UICollectionView,
+                        numberOfItemsInSection section: Int) -> Int {
+        return items.count
+    }
+
+    func collectionView(_ collectionView: UICollectionView,
+                        layout collectionViewLayout: UICollectionViewLayout,
+                        sizeForItemAt indexPath: IndexPath) -> CGSize {
+        let w = (collectionView.bounds.width - 24 - 16) / 3
+        return CGSize(width: w, height: w * 1.32 + 58)
+    }
+
+    func collectionView(_ collectionView: UICollectionView,
+                        cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
+        let cell = collectionView.dequeueReusableCell(
+            withReuseIdentifier: LibraryPosterCell.reuseId, for: indexPath) as! LibraryPosterCell
+        let item = items[indexPath.item]
+        cell.configure(item: item)
+        cell.onEdit = { [weak self] in
+            let vc = LibraryEditViewController(item: item)
+            self?.navigationController?.pushViewController(vc, animated: true)
+        }
+        return cell
+    }
+
+    func collectionView(_ collectionView: UICollectionView,
+                        didSelectItemAt indexPath: IndexPath) {
+        play(item: items[indexPath.item])
+    }
+
+    /// 点海报播放：走现有播放器，隧道直链、拖进度、下载、失效换链都在里面。
+    private func play(item: WBResource) {
+        if item.mediaKind == "link" && item.isVideoPageLink {
+            wbToast("正在抓新直链…")
+            WBVideoLinkResolver.resolve(pageURL: item.url) { [weak self] direct in
+                guard let self = self else { return }
+                if let direct = direct, !direct.isEmpty {
+                    var video = item
+                    video.kind = "video"
+                    video.mime = "video/mp4"
+                    video.url = direct
+                    video.pageUrl = item.url
+                    self.presentViewer(video)
+                } else if let url = URL(string: item.url) {
+                    self.wbToast("直链没抓到，去原站看")
+                    UIApplication.shared.open(url, options: [:], completionHandler: nil)
+                }
+            }
+            return
+        }
+        var video = item
+        if video.mediaKind != "video" {
+            video.kind = "video"
+            video.mime = "video/mp4"
+        }
+        presentViewer(video)
+    }
+
+    private func presentViewer(_ video: WBResource) {
+        let viewer = MediaViewerViewController(resources: [video], startIndex: 0)
+        viewer.modalPresentationStyle = .fullScreen
+        view.endEditing(true)
+        var top: UIViewController = self
+        while let presented = top.presentedViewController { top = presented }
+        top.present(viewer, animated: true, completion: nil)
+    }
+}
+
+// MARK: - 海报卡
+
+final class LibraryPosterCell: UICollectionViewCell {
+    static let reuseId = "LibraryPosterCell"
+    var onEdit: (() -> Void)?
+
+    private let poster = UIImageView()
+    private let durationLabel = UILabel()
+    private let editButton = UIButton(type: .custom)
+    private let titleLabel = UILabel()
+    private let subLabel = UILabel()
+    private var posterURL: String? = nil
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        poster.backgroundColor = UIColor(red: 0.22, green: 0.22, blue: 0.24, alpha: 1)
+        poster.contentMode = .scaleAspectFill
+        poster.clipsToBounds = true
+        poster.layer.cornerRadius = 8
+        poster.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(poster)
+
+        // 封面上显示片子时间（右下角黑底白字）
+        durationLabel.font = UIFont.boldSystemFont(ofSize: 12)
+        durationLabel.textColor = .white
+        durationLabel.backgroundColor = UIColor.black.withAlphaComponent(0.65)
+        durationLabel.layer.cornerRadius = 4
+        durationLabel.layer.masksToBounds = true
+        durationLabel.textAlignment = .center
+        durationLabel.translatesAutoresizingMaskIntoConstraints = false
+        poster.addSubview(durationLabel)
+
+        // 右上角小铅笔：编辑封面/标题/分类/片商/日期
+        editButton.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        editButton.layer.cornerRadius = 14
+        editButton.setImage(UIImage(systemName: "pencil"), for: .normal)
+        editButton.tintColor = .white
+        editButton.translatesAutoresizingMaskIntoConstraints = false
+        editButton.addTarget(self, action: #selector(editTapped), for: .touchUpInside)
+        contentView.addSubview(editButton)
+
+        titleLabel.font = UIFont.systemFont(ofSize: 13)
+        titleLabel.numberOfLines = 2
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(titleLabel)
+
+        subLabel.font = UIFont.systemFont(ofSize: 11)
+        subLabel.textColor = UIColor.gray
+        subLabel.numberOfLines = 1
+        subLabel.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(subLabel)
+
+        NSLayoutConstraint.activate([
+            poster.topAnchor.constraint(equalTo: contentView.topAnchor),
+            poster.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            poster.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            poster.heightAnchor.constraint(equalTo: poster.widthAnchor, multiplier: 1.32),
+
+            durationLabel.trailingAnchor.constraint(equalTo: poster.trailingAnchor, constant: -5),
+            durationLabel.bottomAnchor.constraint(equalTo: poster.bottomAnchor, constant: -5),
+            durationLabel.heightAnchor.constraint(equalToConstant: 18),
+            durationLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
+
+            editButton.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 5),
+            editButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -5),
+            editButton.widthAnchor.constraint(equalToConstant: 28),
+            editButton.heightAnchor.constraint(equalToConstant: 28),
+
+            titleLabel.topAnchor.constraint(equalTo: poster.bottomAnchor, constant: 5),
+            titleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            titleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+
+            subLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
+            subLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            subLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func editTapped() { onEdit?() }
+
+    func configure(item: WBResource) {
+        titleLabel.text = item.displayTitle
+        let parts = [item.studio, item.libDateText].filter { !$0.isEmpty }
+        subLabel.text = parts.joined(separator: " · ")
+        durationLabel.text = item.durationText
+        durationLabel.isHidden = item.durationText.isEmpty
+        poster.image = nil
+        posterURL = item.posterUrl
+        if let url = item.posterUrl, !url.isEmpty {
+            ImageLoader.shared.loadImage(urlString: url) { [weak self] image in
+                guard let self = self, self.posterURL == url else { return }
+                self.poster.image = image
+            }
+        } else if !item.url.isEmpty {
+            // 没封面时从影片抽一帧当海报
+            let url = item.url
+            ImageLoader.shared.loadVideoThumbnail(urlString: url) { [weak self] image in
+                guard let self = self, self.posterURL == nil else { return }
+                self.poster.image = image
+            }
+        }
+    }
+}
+
+// MARK: - 铅笔编辑：封面自己换 / 标题 / 分类 / 片商 / 日期 / 时长
+
+final class LibraryEditViewController: UIViewController,
+    UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+
+    private var item: WBResource
+    private let coverView = UIImageView()
+    private let titleField = UITextField()
+    private let studioField = UITextField()
+    private let categoryField = UITextField()
+    private let durationField = UITextField()
+    private let dateField = UITextField()
+    private var pickedCoverURL: String? = nil
+
+    init(item: WBResource) {
+        self.item = item
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "编辑影片"
+        view.backgroundColor = UIColor(red: 0.97, green: 0.97, blue: 0.97, alpha: 1)
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            title: "保存", style: .done, target: self, action: #selector(saveTapped))
+
+        coverView.backgroundColor = UIColor(red: 0.22, green: 0.22, blue: 0.24, alpha: 1)
+        coverView.contentMode = .scaleAspectFill
+        coverView.clipsToBounds = true
+        coverView.layer.cornerRadius = 10
+        coverView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(coverView)
+        if let url = item.posterUrl, !url.isEmpty {
+            ImageLoader.shared.loadImage(urlString: url) { [weak self] image in
+                self?.coverView.image = image
+            }
+        }
+
+        let coverButton = UIButton(type: .system)
+        coverButton.setTitle("从相册换封面", for: .normal)
+        coverButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: 16)
+        coverButton.backgroundColor = .white
+        coverButton.layer.cornerRadius = 10
+        coverButton.translatesAutoresizingMaskIntoConstraints = false
+        coverButton.addTarget(self, action: #selector(pickCover), for: .touchUpInside)
+        view.addSubview(coverButton)
+
+        let fields: [(String, UITextField, String)] = [
+            ("标题", titleField, item.displayTitle),
+            ("片商", studioField, item.studio),
+            ("分类", categoryField, item.category),
+            ("时长（92:57 这样写）", durationField, item.durationText),
+            ("日期（2027-01-02 这样写）", dateField, item.libDateText)
+        ]
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        for (label, field, value) in fields {
+            let row = UIStackView()
+            row.axis = .vertical
+            row.spacing = 4
+            let lab = UILabel()
+            lab.text = label
+            lab.font = UIFont.systemFont(ofSize: 13)
+            lab.textColor = UIColor.gray
+            field.text = value
+            field.font = UIFont.systemFont(ofSize: 16)
+            field.backgroundColor = .white
+            field.layer.cornerRadius = 8
+            field.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 10, height: 1))
+            field.leftViewMode = .always
+            field.heightAnchor.constraint(equalToConstant: 42).isActive = true
+            row.addArrangedSubview(lab)
+            row.addArrangedSubview(field)
+            stack.addArrangedSubview(row)
+        }
+
+        let removeButton = UIButton(type: .system)
+        removeButton.setTitle("移出资源库", for: .normal)
+        removeButton.setTitleColor(WBColor.danger, for: .normal)
+        removeButton.titleLabel?.font = UIFont.systemFont(ofSize: 16)
+        removeButton.translatesAutoresizingMaskIntoConstraints = false
+        removeButton.addTarget(self, action: #selector(removeTapped), for: .touchUpInside)
+        view.addSubview(removeButton)
+
+        NSLayoutConstraint.activate([
+            coverView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
+            coverView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            coverView.widthAnchor.constraint(equalToConstant: 150),
+            coverView.heightAnchor.constraint(equalToConstant: 198),
+
+            coverButton.topAnchor.constraint(equalTo: coverView.bottomAnchor, constant: 12),
+            coverButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            coverButton.widthAnchor.constraint(equalToConstant: 180),
+            coverButton.heightAnchor.constraint(equalToConstant: 42),
+
+            stack.topAnchor.constraint(equalTo: coverButton.bottomAnchor, constant: 18),
+            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+
+            removeButton.topAnchor.constraint(equalTo: stack.bottomAnchor, constant: 24),
+            removeButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            removeButton.heightAnchor.constraint(equalToConstant: 42)
+        ])
+    }
+
+    @objc private func pickCover() {
+        let picker = UIImagePickerController()
+        picker.sourceType = .photoLibrary
+        picker.mediaTypes = ["public.image"]
+        picker.allowsEditing = true
+        picker.delegate = self
+        present(picker, animated: true, completion: nil)
+    }
+
+    func imagePickerController(_ picker: UIImagePickerController,
+                               didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        picker.dismiss(animated: true, completion: nil)
+        let image = (info[.editedImage] as? UIImage) ?? (info[.originalImage] as? UIImage)
+        guard let image = image else { return }
+        coverView.image = image
+        // 封面图走服务器上传（图片不受 10MB 限制），拿到地址保存时一起存，
+        // 服务器记手动封面，以后换链新封面不覆盖老板自己换的。
+        let maxSide: CGFloat = 720
+        let scale = min(1, maxSide / max(image.size.width, image.size.height))
+        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        let resized = UIGraphicsImageRenderer(size: size).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        guard let data = resized.jpegData(compressionQuality: 0.85) else { return }
+        wbToast("正在上传封面…")
+        APIClient.shared.upload(name: "cover-\(item.id)-\(Int(Date().timeIntervalSince1970)).jpg",
+                                mime: "image/jpeg", data: data) { [weak self] result in
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let url):
+                    self?.pickedCoverURL = url
+                    self?.wbToast("封面传好了，点保存生效")
+                case .failure(let e):
+                    self?.wbAlert("封面没传上", e.message)
+                }
+            }
+        }
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true, completion: nil)
+    }
+
+    private func parseDuration(_ text: String) -> Double? {
+        let parts = text.trimmingCharacters(in: .whitespaces).split(separator: ":")
+        let nums = parts.compactMap { Double($0) }
+        if nums.count == 2 { return nums[0] * 60 + nums[1] }
+        if nums.count == 3 { return nums[0] * 3600 + nums[1] * 60 + nums[2] }
+        return nums.first
+    }
+
+    private func parseDate(_ text: String) -> Double? {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.timeZone = TimeZone(secondsFromGMT: 8 * 3600)
+        return f.date(from: text.trimmingCharacters(in: .whitespaces))?.timeIntervalSince1970
+    }
+
+    @objc private func saveTapped() {
+        APIClient.shared.updateLibrary(
+            id: item.id,
+            title: titleField.text ?? "",
+            studio: studioField.text ?? "",
+            category: categoryField.text ?? "",
+            durationSec: parseDuration(durationField.text ?? ""),
+            dateTs: parseDate(dateField.text ?? ""),
+            coverURL: pickedCoverURL) { [weak self] result in
+            DispatchQueue.main.async {
+                switch result {
+                case .success:
+                    self?.wbToast("保存好了")
+                    self?.navigationController?.popViewController(animated: true)
+                case .failure(let e):
+                    self?.wbAlert("没保存成", e.message)
+                }
+            }
+        }
+    }
+
+    @objc private func removeTapped() {
+        let sheet = UIAlertController(title: "移出资源库？",
+                                      message: "影片还在群里，只是不在资源库海报墙显示",
+                                      preferredStyle: .alert)
+        sheet.addAction(UIAlertAction(title: "移出", style: .destructive) { [weak self] _ in
+            guard let self = self else { return }
+            APIClient.shared.updateLibrary(id: self.item.id, inLibrary: false) { result in
+                DispatchQueue.main.async {
+                    switch result {
+                    case .success:
+                        self.navigationController?.popViewController(animated: true)
+                    case .failure(let e):
+                        self.wbAlert("没移出", e.message)
+                    }
+                }
+            }
+        })
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        present(sheet, animated: true, completion: nil)
+    }
+}
