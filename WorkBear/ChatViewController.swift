@@ -936,7 +936,13 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         })
         }
         if !msg.displayText.isEmpty {
-            sheet.addAction(UIAlertAction(title: "复制文字", style: .default) { _ in
+            sheet.addAction(UIAlertAction(title: "选字复制", style: .default) { [weak self] _ in
+                guard let self = self else { return }
+                let vc = SelectCopyViewController(body: msg.displayText)
+                let nav = UINavigationController(rootViewController: vc)
+                self.present(nav, animated: true)
+            })
+            sheet.addAction(UIAlertAction(title: "复制整条", style: .default) { _ in
                 UIPasteboard.general.string = msg.displayText
             })
         }
@@ -1438,5 +1444,50 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                 }
             }
         }.resume()
+    }
+}
+
+/// 选字复制：整条文字放进可选中文本框，长按拖选一部分，再点系统「拷贝」。
+final class SelectCopyViewController: UIViewController {
+    private let body: String
+    init(body: String) { self.body = body; super.init(nibName: nil, bundle: nil) }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "选字复制"
+        view.backgroundColor = .white
+        navigationItem.leftBarButtonItem = UIBarButtonItem(
+            title: "关闭", style: .plain, target: self, action: #selector(closeTapped))
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            title: "复制整条", style: .plain, target: self, action: #selector(copyAllTapped))
+        let hint = UILabel()
+        hint.text = "长按文字，拖动两头选你要的那段，再点「拷贝」"
+        hint.font = UIFont.systemFont(ofSize: 14)
+        hint.textColor = .gray
+        hint.numberOfLines = 0
+        hint.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(hint)
+        let textView = UITextView()
+        textView.text = body
+        textView.font = UIFont.systemFont(ofSize: 17)
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.dataDetectorTypes = [.link]
+        textView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(textView)
+        NSLayoutConstraint.activate([
+            hint.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            hint.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            hint.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            textView.topAnchor.constraint(equalTo: hint.bottomAnchor, constant: 8),
+            textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+            textView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+            textView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8)
+        ])
+    }
+    @objc private func closeTapped() { dismiss(animated: true) }
+    @objc private func copyAllTapped() {
+        UIPasteboard.general.string = body
+        wbToast("整条复制好了")
     }
 }
