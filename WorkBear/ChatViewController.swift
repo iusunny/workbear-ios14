@@ -556,7 +556,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private var lastBgSignature = ""
     @objc private func appearanceChanged() {
         // 只改字体/字号时不重载背景，免得背景视频从头播
-        let sig = [WBAppearance.bgKind, WBAppearance.bgPath,
+        let sig = [WBAppearance.bgKind, WBAppearance.bgPath, WBAppearance.bgContentMode,
                    "\(WBAppearance.bgDim)", "\(WBAppearance.bgMuted)",
                    "\(WBAppearance.bgClipStart)", "\(WBAppearance.bgClipEnd)",
                    WBAppearance.bgAudioPath].joined(separator: "|")

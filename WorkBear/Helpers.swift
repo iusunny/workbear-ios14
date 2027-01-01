@@ -247,6 +247,11 @@ enum WBAppearance {
         get { d.string(forKey: "wb.bgSource") ?? "" }
         set { d.set(newValue, forKey: "wb.bgSource") }
     }
+    /// 背景铺满方式：fill 填充铺满裁边 / fit 完整适配留边 / original 原始大小居中
+    static var bgContentMode: String {
+        get { d.string(forKey: "wb.bgContentMode") ?? "fill" }
+        set { d.set(newValue, forKey: "wb.bgContentMode"); notify() }
+    }
     /// 背景变暗程度 0-0.8，保证文字看得清
     static var bgDim: CGFloat {
         get { d.object(forKey: "wb.bgDim") == nil ? 0.25 : CGFloat(d.double(forKey: "wb.bgDim")) }
@@ -440,6 +445,7 @@ final class WBChatBackgroundView: UIView {
     private var endObserver: NSObjectProtocol?
     private var timeObserver: Any?
     private var audioPlayer: AVAudioPlayer?
+    private var videoNaturalSize: CGSize = .zero
     /// 外观设置页的预览用：只看画面不出声，免得和聊天页背景声音叠一起
     private let forceMuted: Bool
 
@@ -461,7 +467,15 @@ final class WBChatBackgroundView: UIView {
         super.layoutSubviews()
         imageView.frame = bounds
         dimView.frame = bounds
-        playerLayer?.frame = bounds
+        if WBAppearance.bgContentMode == "original", videoNaturalSize.width > 0 {
+            // 原始大小：视频按原尺寸居中，不放大不缩小，超出屏幕的部分裁掉
+            playerLayer?.frame = CGRect(
+                x: (bounds.width - videoNaturalSize.width) / 2,
+                y: (bounds.height - videoNaturalSize.height) / 2,
+                width: videoNaturalSize.width, height: videoNaturalSize.height)
+        } else {
+            playerLayer?.frame = bounds
+        }
     }
 
     func reload() {
@@ -486,8 +500,18 @@ final class WBChatBackgroundView: UIView {
                 try? AVAudioSession.sharedInstance().setActive(true)
             }
             p.actionAtItemEnd = .none
+            if let track = item.asset.tracks(withMediaType: .video).first {
+                let size = track.naturalSize.applying(track.preferredTransform)
+                videoNaturalSize = CGSize(width: abs(size.width), height: abs(size.height))
+            } else {
+                videoNaturalSize = .zero
+            }
             let layer = AVPlayerLayer(player: p)
-            layer.videoGravity = .resizeAspectFill
+            switch WBAppearance.bgContentMode {
+            case "fit": layer.videoGravity = .resizeAspect
+            case "original": layer.videoGravity = .resize
+            default: layer.videoGravity = .resizeAspectFill
+            }
             layer.frame = bounds
             self.layer.insertSublayer(layer, at: 0)
             player = p
@@ -507,8 +531,14 @@ final class WBChatBackgroundView: UIView {
             }
             seekToClipStart()
         } else {
+            switch WBAppearance.bgContentMode {
+            case "fit": imageView.contentMode = .scaleAspectFit
+            case "original": imageView.contentMode = .center
+            default: imageView.contentMode = .scaleAspectFill
+            }
             imageView.image = UIImage(contentsOfFile: WBAppearance.bgPath)
         }
+        setNeedsLayout()
         bringSubviewToFront(dimView)
     }
 
@@ -577,6 +607,7 @@ final class WBAppearanceSettingsViewController: UIViewController,
     private let sizeSlider = UISlider()
     private let sizeValue = UILabel()
     private var fontButtons: [UIButton] = []
+    private let modeControl = UISegmentedControl(items: ["填充铺满", "完整适配", "原始大小"])
     private var pickKind = ""
     private var lastBgSignature = ""
 
@@ -627,7 +658,8 @@ final class WBAppearanceSettingsViewController: UIViewController,
     }
 
     private func bgSignatureExcludingDim() -> String {
-        [WBAppearance.bgKind, WBAppearance.bgPath, "\(WBAppearance.bgMuted)",
+        [WBAppearance.bgKind, WBAppearance.bgPath, WBAppearance.bgContentMode,
+         "\(WBAppearance.bgMuted)",
          "\(WBAppearance.bgClipStart)", "\(WBAppearance.bgClipEnd)",
          WBAppearance.bgAudioPath].joined(separator: "|")
     }
@@ -763,6 +795,14 @@ final class WBAppearanceSettingsViewController: UIViewController,
         let (card, stack) = makeCard("画面")
         statusLabel(bgStatus)
         stack.addArrangedSubview(bgStatus)
+        modeControl.selectedSegmentIndex = ["fill", "fit", "original"]
+            .firstIndex(of: WBAppearance.bgContentMode) ?? 0
+        modeControl.addTarget(self, action: #selector(modeChanged), for: .valueChanged)
+        modeControl.heightAnchor.constraint(equalToConstant: 38).isActive = true
+        stack.addArrangedSubview(modeControl)
+        stack.addArrangedSubview(noteLabel(
+            "填充铺满：铺满全屏，边上裁掉一点；完整适配：整张都看见，上下或左右留边；"
+            + "原始大小：不放大不缩小，居中显示。"))
         stack.addArrangedSubview(buttonRow([
             makeButton("本地图片", action: #selector(pickImage)),
             makeButton("本地视频", action: #selector(pickVideo)),
@@ -826,6 +866,10 @@ final class WBAppearanceSettingsViewController: UIViewController,
 
     private func trimSeconds(_ v: Double) -> String {
         v == v.rounded() ? "\(Int(v))" : "\(v)"
+    }
+
+    @objc private func modeChanged() {
+        WBAppearance.bgContentMode = ["fill", "fit", "original"][modeControl.selectedSegmentIndex]
     }
 
     @objc private func pickImage() { pickBackground(kind: "image") }
@@ -896,6 +940,8 @@ final class WBAppearanceSettingsViewController: UIViewController,
         title.text = "背景声音"
         title.font = UIFont.systemFont(ofSize: 15)
         soundSwitch.isOn = !WBAppearance.bgMuted
+        modeControl.selectedSegmentIndex = ["fill", "fit", "original"]
+            .firstIndex(of: WBAppearance.bgContentMode) ?? 0
         soundSwitch.onTintColor = WBColor.accent
         soundSwitch.addTarget(self, action: #selector(soundToggled), for: .valueChanged)
         let spacer = UIView()
@@ -1026,6 +1072,8 @@ final class WBAppearanceSettingsViewController: UIViewController,
             audioStatus.text = "现在：没单独选声音"
         }
         soundSwitch.isOn = !WBAppearance.bgMuted
+        modeControl.selectedSegmentIndex = ["fill", "fit", "original"]
+            .firstIndex(of: WBAppearance.bgContentMode) ?? 0
         if !dimSlider.isTracking {
             dimSlider.value = Float(WBAppearance.bgDim)
             dimValue.text = "\(Int(WBAppearance.bgDim / 0.8 * 100))%"
