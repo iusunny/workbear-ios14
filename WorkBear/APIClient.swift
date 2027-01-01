@@ -52,6 +52,7 @@ final class APIClient {
 
     enum APIError: Error {
         case badURL
+        case custom(String)
         case http(Int, String)
         case empty
         case decode
@@ -63,6 +64,7 @@ final class APIClient {
 
         var message: String {
             switch self {
+            case .custom(let text): return text
             case .badURL: return "服务器地址不对，检查一下设置里的地址"
             case .http(let code, let body):
                 if code == 401 { return "登录失效了，重新输密码登录" }
@@ -153,6 +155,25 @@ final class APIClient {
                 } else {
                     completion(.failure(.http(401, "密码不对")))
                 }
+            }
+        }
+    }
+
+    /// 修改启动（登录）密码：旧密码对了服务器才改，改完旧密码作废。
+    /// 当前这台的登录不掉，其他地方的登录会被踢掉。
+    func changePassword(oldPassword: String, newPassword: String,
+                        completion: @escaping (Result<Void, APIError>) -> Void) {
+        raw(path: "/api/app/change-password", method: "POST",
+            body: ["old_password": oldPassword, "new_password": newPassword]) { result in
+            switch result {
+            case .failure(let e):
+                if case .http(let code, _) = e, code == 400 {
+                    completion(.failure(.custom("旧密码不对，再想想")))
+                } else {
+                    completion(.failure(e))
+                }
+            case .success:
+                completion(.success(()))
             }
         }
     }
