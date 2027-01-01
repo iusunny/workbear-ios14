@@ -363,8 +363,10 @@ final class WBAerialPlayer {
         player.isMuted = true
         // 播完自动接队列里的下一段，这就是全部自动切换逻辑
         player.actionAtItemEnd = .advance
-        // 航拍文件大，别等攒够缓冲才播，有画面就先动起来
-        player.automaticallyWaitsToMinimizeStalling = false
+        // automaticallyWaitsToMinimizeStalling 保持默认 true：
+        // 设 false 时播到尾巴缓冲跟不上会停在最后一帧，
+        // 既不发播完通知、队列也不接力，自动切换就死了
+        // （2027-01-01 老板实测手动能切、自动不切，就是这个）
         for name in [UIApplication.willEnterForegroundNotification,
                      UIApplication.didBecomeActiveNotification,
                      UIApplication.protectedDataDidBecomeAvailableNotification] {
@@ -450,8 +452,7 @@ final class WBAerialPlayer {
         // 不把同一段从头重播（只在回前台这一刻看一次，不盯梢）
         let duration = current.duration.seconds
         if duration.isFinite, duration > 0,
-           current.currentTime().seconds >= duration - 0.05,
-           player.items().count > 1 {
+           current.currentTime().seconds >= duration - 0.05 {
             next()
             return
         }
@@ -506,8 +507,10 @@ final class WBAerialPlayer {
             let item = order.removeFirst()
             guard let url = URL(string: item.url) else { continue }
             let playerItem = AVPlayerItem(url: url)
-            // 预排的段多攒一点缓冲，接力瞬间直接有画面
-            playerItem.preferredForwardBufferDuration = 10
+            // 不给预排的段设 preferredForwardBufferDuration：
+            // 设了队列里 6 段会一起抢带宽下载，当前段尾巴反而
+            // 饿死、卡在最后一帧不发播完通知。不设时系统只
+            // 预加载下一段，当前段优先，接力照样丝滑
             guard player.canInsert(playerItem, after: player.items().last)
             else { break }
             queued[ObjectIdentifier(playerItem)] = item
@@ -546,8 +549,9 @@ final class WBAerialPlayer {
             // 万一还停在播完这段（队列没接上），手动推它一把
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 guard let self = self else { return }
-                if self.player.currentItem === playerItem,
-                   self.player.items().count > 1 {
+                if self.player.currentItem === playerItem {
+                    // 队列只剩播完这段也走 next()（它会重排一队），
+                    // 不能只补货就 play()，播完的段 play 不动
                     self.next()
                 } else {
                     self.cleanupFinished()
@@ -570,7 +574,15 @@ final class WBAerialPlayer {
                   playerItem === self.player.currentItem,
                   WBAerial.canPlayNow,
                   WBAppearance.bgKind == "aerial" else { return }
-            self.player.play()
+            // 卡在尾巴最后两秒（尾巴没缓冲下来、播完通知永远不来）
+            // 就直接接下一段，别停在最后一帧等
+            let duration = playerItem.duration.seconds
+            if duration.isFinite, duration > 0,
+               playerItem.currentTime().seconds >= duration - 2 {
+                self.next()
+            } else {
+                self.player.play()
+            }
         })
         observers[id] = tokens
         statusObservations[id] = playerItem.observe(\.status, options: [.new]) {
