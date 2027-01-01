@@ -64,7 +64,7 @@ final class LibraryViewController: UIViewController,
         let layout = UICollectionViewFlowLayout()
         layout.minimumInteritemSpacing = 8
         layout.minimumLineSpacing = 12
-        layout.sectionInset = UIEdgeInsets(top: 10, left: 12, right: 12, bottom: 10)
+        layout.sectionInset = UIEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         collectionView.backgroundColor = .clear
         collectionView.dataSource = self
