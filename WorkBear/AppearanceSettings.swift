@@ -380,6 +380,31 @@ final class WBAerialPlayer {
         NotificationCenter.default.addObserver(
             self, selector: #selector(resumeIfNeeded),
             name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        // 保险丝：老板实测播完不切、卡在最后一帧，回 App 还重播同段，
+        // 说明单靠播完通知不可靠。盯着进度，快到结尾就主动切到
+        // 预加载好的下一段；已经播完停住的也立刻切，不重播同段。
+        player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
+            queue: .main) { [weak self] _ in
+            self?.checkNearEnd()
+        }
+    }
+
+    /// 当前段快播完/已播完就切下一段（预加载好的直接接上）
+    private func checkNearEnd() {
+        guard layerCount > 0, WBAerial.canPlayNow,
+              WBAppearance.bgKind == "aerial",
+              let item = currentItemRef, player.currentItem === item
+        else { return }
+        let duration = item.duration.seconds
+        guard duration.isFinite, duration > 0 else { return }
+        let remaining = duration - item.currentTime().seconds
+        if remaining <= 0.05 {
+            handleEnded(item, index: loadedIndex)
+        } else if remaining <= 0.4, nextItemRef?.status == .readyToPlay {
+            // 下一段已经预加载好，提前零点几秒切，画面无缝接上
+            handleEnded(item, index: loadedIndex)
+        }
     }
 
     func registerLayer() {
@@ -624,6 +649,15 @@ final class WBAerialPlayer {
             if player.currentItem == nil {
                 loadCurrent()
             } else {
+                // 回前台/解锁时如果当前段已经播完停住，直接切下一段，
+                // 不要 play() 把同一段从头重播
+                let duration = currentItemRef?.duration.seconds ?? 0
+                let now = currentItemRef?.currentTime().seconds ?? 0
+                if duration.isFinite, duration > 0, now >= duration - 0.05,
+                   let item = currentItemRef {
+                    handleEnded(item, index: loadedIndex)
+                    return
+                }
                 ensureNext()
                 player.play()
             }
