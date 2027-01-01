@@ -386,7 +386,8 @@ enum WBAppearance {
             guard let data = d.data(forKey: "wb.recentBgs"),
                   let list = try? JSONDecoder().decode([RecentBg].self, from: data)
             else { return [] }
-            return list.filter { bgPathExists($0.path) }
+            // 原文件删了也留着，缩略图变灰提示重选，长按可删
+            return list
         }
         set {
             if let data = try? JSONEncoder().encode(newValue) {
@@ -442,6 +443,22 @@ enum WBAppearance {
         var list = recentBgs.filter { $0.path != entry.path }
         list.insert(entry, at: 0)
         recentBgs = list
+        notify()
+    }
+    /// 长按缩略图删这一格：删缩略图和缓存文件，相册原文件不删；
+    /// 删的正是当前背景且原文件已没了，就把当前背景清掉
+    static func removeRecent(_ entry: RecentBg) {
+        recentBgs = recentBgs.filter { $0.path != entry.path }
+        if !entry.thumbPath.isEmpty {
+            try? FileManager.default.removeItem(atPath: entry.thumbPath)
+        }
+        if entry.path == bgPath {
+            if !bgPathExists(entry.path) {
+                bgKind = ""; bgPath = ""; bgSource = ""; bgVersion += 1
+            }
+        } else if !isAlbumPath(entry.path) {
+            try? FileManager.default.removeItem(atPath: entry.path)
+        }
         notify()
     }
     static func seedRecentIfNeeded() {
@@ -961,6 +978,8 @@ final class WBAppearanceSettingsViewController: UIViewController,
             recentStack.heightAnchor.constraint(equalTo: scroll.heightAnchor)
         ])
         stack.addArrangedSubview(scroll)
+        stack.addArrangedSubview(noteLabel(
+            "点缩略图换背景，长按删这一格。相册原文件删了的会变灰，点它会提示重选。"))
         return card
     }
     private func rebuildRecentThumbs() {
@@ -981,7 +1000,16 @@ final class WBAppearanceSettingsViewController: UIViewController,
                let img = UIImage(contentsOfFile: entry.thumbPath) {
                 b.setBackgroundImage(img, for: .normal)
             }
-            if entry.kind == "video" {
+            let missing = !WBAppearance.bgPathExists(entry.path)
+            if missing {
+                // 相册原文件删了：缩略图变灰，点它提示重选
+                b.backgroundColor = UIColor(white: 0.75, alpha: 1)
+                b.setBackgroundImage(nil, for: .normal)
+                b.alpha = 0.55
+                b.setTitle("已删", for: .normal)
+                b.setTitleColor(.darkGray, for: .normal)
+                b.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .bold)
+            } else if entry.kind == "video" {
                 b.setTitle("▶", for: .normal)
                 b.setTitleColor(.white, for: .normal)
                 b.titleLabel?.font = UIFont.systemFont(ofSize: 22, weight: .bold)
@@ -995,13 +1023,32 @@ final class WBAppearanceSettingsViewController: UIViewController,
                 b.layer.borderColor = WBColor.accent.cgColor
             }
             b.addTarget(self, action: #selector(recentTapped(_:)), for: .touchUpInside)
+            let lp = UILongPressGestureRecognizer(
+                target: self, action: #selector(recentLongPressed(_:)))
+            b.addGestureRecognizer(lp)
             recentStack.addArrangedSubview(b)
         }
     }
     @objc private func recentTapped(_ sender: UIButton) {
         let list = WBAppearance.recentBgs
         guard list.indices.contains(sender.tag) else { return }
-        WBAppearance.applyRecent(list[sender.tag])
+        let entry = list[sender.tag]
+        if !WBAppearance.bgPathExists(entry.path) {
+            wbAlert("原文件已删",
+                    "相册里的原\(entry.kind == "video" ? "视频" : "图片")删了，"
+                    + "这个背景用不了了，请重新选一个背景。"
+                    + "长按这个灰缩略图可以把这一格删掉。")
+            return
+        }
+        WBAppearance.applyRecent(entry)
+    }
+    @objc private func recentLongPressed(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began,
+              let b = gesture.view as? UIButton else { return }
+        let list = WBAppearance.recentBgs
+        guard list.indices.contains(b.tag) else { return }
+        WBAppearance.removeRecent(list[b.tag])
+        wbToast("这一格背景删了")
     }
 
     // MARK: 画面
@@ -1283,6 +1330,8 @@ final class WBAppearanceSettingsViewController: UIViewController,
         if WBAppearance.hasBackground {
             let kind = WBAppearance.bgKind == "video" ? "视频" : "图片"
             bgStatus.text = "现在：\(kind)背景（\(WBAppearance.bgSource)）"
+        } else if !WBAppearance.bgPath.isEmpty {
+            bgStatus.text = "现在：原文件已删，背景用不了了，请重新选一个"
         } else {
             bgStatus.text = "现在：没设背景"
         }
