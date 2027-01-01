@@ -262,7 +262,7 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
         }
         let attr = NSMutableAttributedString(
             string: body,
-            attributes: [.font: UIFont.systemFont(ofSize: WBAppearance.fontSize),
+            attributes: [.font: WBAppearance.font(size: WBAppearance.fontSize),
                          .foregroundColor: color])
         // http(s):// 开头和 www. 开头的都算网址，www. 的补 https:// 再打开
         let pattern = "(?:https?://|www\\.)[^\\s<>\"'，。；：、）】]+"
@@ -298,7 +298,7 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
                 attr.addAttributes(
                     [.backgroundColor: UIColor.systemYellow,
                      .foregroundColor: UIColor.black,
-                     .font: UIFont.boldSystemFont(ofSize: WBAppearance.fontSize)],
+                     .font: WBAppearance.font(size: WBAppearance.fontSize, bold: true)],
                     range: found)
                 let next = found.location + max(found.length, 1)
                 if next >= ns.length { break }
@@ -357,7 +357,7 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
         if !message.transcript.isEmpty {
             transcriptLabel.isHidden = false
             transcriptLabel.text = "转文字：" + message.transcript
-            transcriptLabel.font = UIFont.systemFont(ofSize: max(13, WBAppearance.fontSize - 2))
+            transcriptLabel.font = WBAppearance.font(size: max(13, WBAppearance.fontSize - 2))
         } else {
             transcriptLabel.isHidden = true
             transcriptLabel.text = nil
@@ -554,7 +554,7 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
             let rect = showText.boundingRect(
                 with: CGSize(width: contentMaxW, height: 4000),
                 options: [.usesLineFragmentOrigin],
-                attributes: [.font: UIFont.systemFont(ofSize: WBAppearance.fontSize)], context: nil)
+                attributes: [.font: WBAppearance.font(size: WBAppearance.fontSize)], context: nil)
             m.textW = ceil(rect.width)
             m.textH = ceil(rect.height) + 4
         }
@@ -580,7 +580,7 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
             let tr = ("转文字：" + message.transcript).boundingRect(
                 with: CGSize(width: contentMaxW, height: 2000),
                 options: [.usesLineFragmentOrigin],
-                attributes: [.font: UIFont.systemFont(ofSize: max(13, WBAppearance.fontSize - 2))],
+                attributes: [.font: WBAppearance.font(size: max(13, WBAppearance.fontSize - 2))],
                 context: nil)
             m.transcriptH = ceil(tr.height) + 6
         }
