@@ -330,6 +330,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         inputContainer.addSubview(micButton)
 
         textView.font = UIFont.systemFont(ofSize: 16)
+        textView.returnKeyType = .send   // 键盘换行键就是发送
         textView.layer.cornerRadius = 8
         textView.layer.borderWidth = 0.5
         textView.layer.borderColor = UIColor.lightGray.cgColor
@@ -583,6 +584,17 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         setMentionBarVisible(false)
         textViewDidChange(textView)
         textView.becomeFirstResponder()
+    }
+
+    /// 换行就是发送：按键盘换行键直接发，不往输入框里加换行
+    func textView(_ textView: UITextView,
+                  shouldChangeTextIn range: NSRange,
+                  replacementText text: String) -> Bool {
+        if text == "\n" {
+            sendTapped()
+            return false
+        }
+        return true
     }
 
     func textViewDidChange(_ textView: UITextView) {
