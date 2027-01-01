@@ -31,6 +31,8 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     }
     private var pendingAttachments: [PendingAttachment] = []
     private var sendingAttachments = false
+    /// 自己刚发了消息：不管刚才停在历史哪一页，消息推回来都必须滚到最底。
+    private var forceScrollToBottomOnNextMessage = false
 
     private let tableView = UITableView()
     private let inputContainer = UIView()
@@ -558,7 +560,12 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                         let added = self.merge(list)
                         if added > 0 || !list.isEmpty {
                             self.tableView.reloadData()
-                            if wasAtBottom { self.scrollToBottom(animated: true) }
+                            // 自己发的消息推回来必滚到底；别人发的只有本来在底部才跟滚，
+                            // 免得老板翻历史时被拽走。
+                            if wasAtBottom || self.forceScrollToBottomOnNextMessage {
+                                self.forceScrollToBottomOnNextMessage = false
+                                self.scrollToBottom(animated: true)
+                            }
                         }
                     }
                     self.startPolling()
@@ -631,16 +638,28 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
 
     private func scrollToBottom(animated: Bool) {
         guard !messages.isEmpty else { return }
-        if animated {
-            tableView.scrollToRow(at: IndexPath(row: messages.count - 1, section: 0),
-                                  at: .bottom, animated: true)
-        } else {
-            // 直接把偏移钉到最底，不走 scrollToRow 的估算，打开就停在最新消息
-            tableView.layoutIfNeeded()
-            let bottom = tableView.contentSize.height - tableView.bounds.height
-                + tableView.adjustedContentInset.bottom
-            tableView.setContentOffset(CGPoint(x: 0, y: max(-tableView.adjustedContentInset.top, bottom)),
-                                       animated: false)
+        // 直接把偏移钉到最底，不走 scrollToRow 的估算（图片卡高度估不准时会差一截）
+        tableView.layoutIfNeeded()
+        let bottom = tableView.contentSize.height - tableView.bounds.height
+            + tableView.adjustedContentInset.bottom
+        tableView.setContentOffset(CGPoint(x: 0, y: max(-tableView.adjustedContentInset.top, bottom)),
+                                   animated: animated)
+    }
+
+    /// 发送成功后滚到底：先滚一次，键盘收起动画结束后再钉一次，
+    /// 自己这条等长轮询推回来时再由 force 标记滚一次，三重保证停在最底。
+    private func scrollToBottomAfterSending() {
+        forceScrollToBottomOnNextMessage = true
+        view.layoutIfNeeded()
+        scrollToBottom(animated: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self = self, self.forceScrollToBottomOnNextMessage else { return }
+            self.view.layoutIfNeeded()
+            self.scrollToBottom(animated: false)
+        }
+        // 自己这条要是已经推回来了，标记别一直留着，免得过会儿别人发消息也把老板拽到底
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.forceScrollToBottomOnNextMessage = false
         }
     }
 
@@ -997,7 +1016,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                         self.toggleCreateTask()
                         self.wbToast("发了，也进看板了")
                     }
-                    // 自己这条等长轮询推回来显示，保证跟服务器一致
+                    // 自己这条等长轮询推回来显示，保证跟服务器一致；先滚到底，
+                    // 推回来时再强制滚一次，不停在历史中间。
+                    self.scrollToBottomAfterSending()
                 case .failure(let e):
                     self.wbAlert("没发出去", e.message)
                 }
@@ -1135,6 +1156,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                                             self.cancelQuote()
                                             if self.createTaskOn { self.toggleCreateTask() }
                                             if completion == nil { self.wbToast("发好了") }
+                                            self.scrollToBottomAfterSending()
                                             completion?(true)
                                         case .failure(let e):
                                             self.wbAlert("消息没发出去", e.message)
