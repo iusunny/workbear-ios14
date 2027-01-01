@@ -44,6 +44,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private var readTimer: Timer?
     private var previewFileURL: URL?
     private let inputContainer = UIView()
+    /// 输入区下方同色底衬：横屏 / 键盘收起后输入区和屏幕底之间留缝时，
+    /// 这块把缝盖住，不露背景视频（键盘弹起时它在键盘底下，看不见）
+    private let inputBottomFiller = UIView()
     private var inputBottomConstraint: NSLayoutConstraint!
     private let mentionScroll = UIScrollView()
     private let quoteBar = UIView()
@@ -140,6 +143,17 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         inputBottomConstraint = inputContainer.bottomAnchor.constraint(
             equalTo: view.bottomAnchor)
         inputBottomConstraint.isActive = true
+        // 底衬：输入区底到屏幕底整块同色，横屏留缝也不露背景
+        inputBottomFiller.backgroundColor = inputContainer.backgroundColor
+        inputBottomFiller.translatesAutoresizingMaskIntoConstraints = false
+        view.insertSubview(inputBottomFiller, belowSubview: inputContainer)
+        NSLayoutConstraint.activate([
+            inputBottomFiller.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            inputBottomFiller.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            inputBottomFiller.topAnchor.constraint(
+                equalTo: inputContainer.bottomAnchor, constant: -1),
+            inputBottomFiller.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
 
         NotificationCenter.default.addObserver(
             self, selector: #selector(keyboardWillChange(_:)),
@@ -603,7 +617,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
               let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double
         else { return }
-        let overlap = max(0, view.bounds.height - frame.origin.y)
+        // 键盘框是窗口坐标，横屏时直接减会算错、底部留缝露背景，先换算到本页坐标
+        let kbInView = view.convert(frame, from: nil)
+        let overlap = max(0, view.bounds.height - kbInView.origin.y)
         inputBottomConstraint.constant = -overlap
         UIView.animate(withDuration: duration) {
             self.view.layoutIfNeeded()
