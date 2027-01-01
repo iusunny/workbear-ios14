@@ -26,6 +26,7 @@
 		AA0000000000000000000017 /* LoginViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000017 /* LoginViewController.swift */; };
 		AA0000000000000000000018 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000018 /* Assets.xcassets */; };
 		AA0000000000000000000019 /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000019 /* LaunchScreen.storyboard */; };
+		AA0000000000000000000020 /* GestureLock.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000023 /* GestureLock.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -50,6 +51,7 @@
 		BB0000000000000000000019 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
 		BB0000000000000000000020 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		BB0000000000000000000021 /* WorkBear.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = WorkBear.entitlements; sourceTree = "<group>"; };
+		BB0000000000000000000023 /* GestureLock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GestureLock.swift; sourceTree = "<group>"; };
 		BB0000000000000000000022 /* WorkBear.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WorkBear.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -92,6 +94,7 @@
 				BB0000000000000000000015 /* DownloadsViewController.swift */,
 				BB0000000000000000000016 /* SettingsViewController.swift */,
 				BB0000000000000000000017 /* LoginViewController.swift */,
+				BB0000000000000000000023 /* GestureLock.swift */,
 				BB0000000000000000000018 /* Assets.xcassets */,
 				BB0000000000000000000019 /* LaunchScreen.storyboard */,
 				BB0000000000000000000020 /* Info.plist */,
@@ -103,7 +106,8 @@
 		DD0000000000000000000005 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				BB0000000000000000000022 /* WorkBear.app */,
+				BB0000000000000000000023 /* GestureLock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GestureLock.swift; sourceTree = "<group>"; };
+		BB0000000000000000000022 /* WorkBear.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -195,6 +199,7 @@
 				AA0000000000000000000015 /* DownloadsViewController.swift in Sources */,
 				AA0000000000000000000016 /* SettingsViewController.swift in Sources */,
 				AA0000000000000000000017 /* LoginViewController.swift in Sources */,
+				AA0000000000000000000020 /* GestureLock.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
