@@ -1,10 +1,12 @@
 import UIKit
 import AVFoundation
+import QuickLook
+import Speech
 
 /// 聊天窗口：群聊和 DM 共用。channel = "group" 或 "dm:员工名"
 final class ChatViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate,
     UITextViewDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate,
-    UIDocumentPickerDelegate, AVAudioRecorderDelegate {
+    UIDocumentPickerDelegate, AVAudioRecorderDelegate, QLPreviewControllerDataSource {
 
     let channel: String
     let isDM: Bool
@@ -38,6 +40,10 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private var forceScrollToBottomOnNextMessage = false
 
     private let tableView = UITableView()
+    private let bgView = WBChatBackgroundView()
+    private var readTimer: Timer?
+    private var previewFileURL: URL?
+    private var bgPickerKind = "image"
     private let inputContainer = UIView()
     private var inputBottomConstraint: NSLayoutConstraint!
     private let mentionScroll = UIScrollView()
@@ -74,6 +80,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         pollStopped = true
         pollTask?.cancel()
         recordTimer?.invalidate()
+        readTimer?.invalidate()
     }
 
     // MARK: - 界面
@@ -87,13 +94,22 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                 image: UIImage(systemName: "line.horizontal.3"),
                 style: .plain, target: self, action: #selector(menuTapped))
         }
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
+        // 右上角：搜索 + 三点菜单（背景/字号入口在三点里）
+        let searchItem = UIBarButtonItem(
             image: UIImage(systemName: "magnifyingglass"),
             style: .plain, target: self, action: #selector(searchTapped))
+        let moreItem = UIBarButtonItem(
+            image: UIImage(systemName: "ellipsis"),
+            style: .plain, target: self, action: #selector(moreTapped))
+        navigationItem.rightBarButtonItems = [moreItem, searchItem]
+        updateTitleCount()
 
         tableView.dataSource = self
         tableView.delegate = self
-        tableView.backgroundColor = WBColor.chatBackground
+        tableView.backgroundColor = .clear
+        bgView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(bgView)
+        bgView.wbPin(to: view)
         tableView.separatorStyle = .none
         tableView.register(MessageCell.self, forCellReuseIdentifier: MessageCell.reuseId)
         tableView.keyboardDismissMode = .onDrag
@@ -137,6 +153,12 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         NotificationCenter.default.addObserver(
             self, selector: #selector(legacyResourceRegistered(_:)),
             name: .wbLegacyResourceRegistered, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appearanceChanged),
+            name: .wbAppearanceChanged, object: nil)
+        readTimer = Timer.scheduledTimer(withTimeInterval: 12, repeats: true) { [weak self] _ in
+            self?.refreshReadStatus()
+        }
 
         loadInitial()   // 长轮询等首屏拉完再开，不然 since 为空会把最旧消息一批批补进来从头滚
     }
@@ -525,7 +547,38 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         }
     }
 
+    private func updateTitleCount() {
+        if isDM { return }
+        let n = EmployeeStore.shared.employees.count
+        // 群聊人数：员工 + 老板自己，像微信那样标题后面带人数
+        title = n > 0 ? "群聊（\(n + 1)）" : "群聊"
+    }
+
+    @objc private func appearanceChanged() {
+        bgView.reload()
+        tableView.reloadData()
+    }
+
+    private func refreshReadStatus() {
+        let ids = messages.filter { $0.isMine && Int64($0.id) != nil }.suffix(60).map { $0.id }
+        guard !ids.isEmpty else { return }
+        APIClient.shared.fetchReadStatus(ids: Array(ids)) { [weak self] reads in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                var changed = false
+                for i in self.messages.indices {
+                    if let r = reads[self.messages[i].id], r != self.messages[i].readBy {
+                        self.messages[i].readBy = r
+                        changed = true
+                    }
+                }
+                if changed { self.tableView.reloadData() }
+            }
+        }
+    }
+
     @objc private func employeesUpdated() {
+        updateTitleCount()
         if !mentionScroll.isHidden { rebuildMentionButtons() }
         let wasAtBottom = didInitialLoad && isNearBottom()
         tableView.reloadData()   // 头像可能刚到
@@ -904,6 +957,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             let sheet = UIAlertController(title: res.name,
                                           message: WBFormat.size(res.size),
                                           preferredStyle: .actionSheet)
+            sheet.addAction(UIAlertAction(title: "直接预览（不下载）", style: .default) { [weak self] _ in
+                self?.previewFile(res: res)
+            })
             sheet.addAction(UIAlertAction(title: "下载到下载列表", style: .default) { _ in
                 DownloadManager.shared.enqueue(resource: res)
             })
@@ -966,6 +1022,18 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             self.view.layoutIfNeeded()
             self.textView.becomeFirstResponder()
         })
+        }
+        if msg.resource?.mediaKind == "voice" {
+            sheet.addAction(UIAlertAction(
+                title: msg.transcript.isEmpty ? "语音转文字" : "重新转文字",
+                style: .default) { [weak self] _ in
+                self?.transcribeVoice(message: msg)
+            })
+            if !msg.transcript.isEmpty {
+                sheet.addAction(UIAlertAction(title: "复制转好的文字", style: .default) { _ in
+                    UIPasteboard.general.string = msg.transcript
+                })
+            }
         }
         if !msg.displayText.isEmpty {
             sheet.addAction(UIAlertAction(title: "复制文字", style: .default) { _ in
@@ -1202,6 +1270,23 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                                didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
         picker.dismiss(animated: true, completion: nil)
         let mediaType = info[.mediaType] as? String ?? ""
+        if bgPickerKind == "bg-video" || bgPickerKind == "bg-image" {
+            let kind = bgPickerKind == "bg-video" ? "video" : "image"
+            bgPickerKind = ""
+            if kind == "video", let url = info[.mediaURL] as? URL {
+                wbToast("正在设视频背景…")
+                WBAppearance.setLocalBackground(from: url, kind: "video") { [weak self] ok in
+                    self?.wbToast(ok ? "视频背景设好了，静音循环" : "视频背景没设成，换一个试试")
+                }
+            } else if let image = info[.originalImage] as? UIImage {
+                WBAppearance.setLocalImage(image) { [weak self] ok in
+                    self?.wbToast(ok ? "图片背景设好了" : "图片背景没设成")
+                }
+            } else {
+                wbToast("没选到，背景没改")
+            }
+            return
+        }
         if mediaType == "public.movie", let url = info[.mediaURL] as? URL {
             let name = url.lastPathComponent
             if let data = try? Data(contentsOf: url) {
@@ -1473,5 +1558,206 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             }
         }.resume()
     }
-}
 
+    // MARK: - 右上角三点菜单：聊天背景 / 字号
+
+    @objc private func moreTapped() {
+        let sheet = UIAlertController(
+            title: "聊天外观",
+            message: WBAppearance.hasBackground
+                ? "当前背景：\(WBAppearance.bgKind == "video" ? "视频" : "图片")（\(WBAppearance.bgSource)）"
+                : "当前没设背景",
+            preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "背景图片（本地相册）", style: .default) { [weak self] _ in
+            self?.pickBackground(kind: "bg-image")
+        })
+        sheet.addAction(UIAlertAction(title: "背景视频（本地相册，静音循环）", style: .default) { [weak self] _ in
+            self?.pickBackground(kind: "bg-video")
+        })
+        sheet.addAction(UIAlertAction(title: "在线背景链接（图片/视频）", style: .default) { [weak self] _ in
+            self?.onlineBackgroundTapped()
+        })
+        sheet.addAction(UIAlertAction(title: "背景变暗程度", style: .default) { [weak self] _ in
+            self?.dimTapped()
+        })
+        sheet.addAction(UIAlertAction(title: "聊天字号", style: .default) { [weak self] _ in
+            self?.fontSizeTapped()
+        })
+        if WBAppearance.hasBackground {
+            sheet.addAction(UIAlertAction(title: "清除背景", style: .destructive) { [weak self] _ in
+                WBAppearance.clearBackground()
+                self?.wbToast("背景清除了")
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = view
+            pop.sourceRect = CGRect(x: view.bounds.width - 40, y: 60, width: 1, height: 1)
+        }
+        present(sheet, animated: true, completion: nil)
+    }
+
+    private func pickBackground(kind: String) {
+        bgPickerKind = kind
+        let picker = UIImagePickerController()
+        picker.sourceType = .photoLibrary
+        picker.mediaTypes = kind == "bg-video" ? ["public.movie"] : ["public.image"]
+        picker.delegate = self
+        present(picker, animated: true, completion: nil)
+    }
+
+    private func onlineBackgroundTapped() {
+        let alert = UIAlertController(
+            title: "在线背景链接",
+            message: "粘贴图片或视频直链（.jpg/.png/.mp4/.mov 结尾）。下载缓存到 App 里，不每次重新下。",
+            preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = "https://…/bg.mp4"
+            field.keyboardType = .URL
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        alert.addAction(UIAlertAction(title: "设为背景", style: .default) { [weak self, weak alert] _ in
+            let text = (alert?.textFields?.first?.text ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            self?.wbToast("正在下载背景…")
+            WBAppearance.setOnlineBackground(urlString: text) { ok, msg in
+                self?.wbToast(msg)
+                _ = ok
+            }
+        })
+        present(alert, animated: true, completion: nil)
+    }
+
+    private func dimTapped() {
+        let sheet = UIAlertController(title: "背景变暗程度",
+                                      message: "越暗文字越清楚", preferredStyle: .actionSheet)
+        for (label, v) in [("不变暗", CGFloat(0)), ("轻微", CGFloat(0.2)),
+                           ("中等", CGFloat(0.4)), ("很暗", CGFloat(0.65))] {
+            sheet.addAction(UIAlertAction(title: label, style: .default) { _ in
+                WBAppearance.bgDim = v
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = view
+            pop.sourceRect = CGRect(x: view.bounds.width - 40, y: 60, width: 1, height: 1)
+        }
+        present(sheet, animated: true, completion: nil)
+    }
+
+    private func fontSizeTapped() {
+        let sheet = UIAlertController(title: "聊天字号",
+                                      message: "现在 \(Int(WBAppearance.fontSize)) 号",
+                                      preferredStyle: .actionSheet)
+        for size in [CGFloat(14), 16, 18, 20, 22] {
+            sheet.addAction(UIAlertAction(title: "\(Int(size)) 号字", style: .default) { _ in
+                WBAppearance.fontSize = size
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = view
+            pop.sourceRect = CGRect(x: view.bounds.width - 40, y: 60, width: 1, height: 1)
+        }
+        present(sheet, animated: true, completion: nil)
+    }
+
+    // MARK: - 文件直接预览（QuickLook，不进下载列表）
+
+    private func previewFile(res: WBResource) {
+        guard let req = ImageLoader.request(for: res.url) else {
+            wbToast("文件链接不对"); return
+        }
+        wbToast("正在打开预览…")
+        URLSession.shared.downloadTask(with: req) { [weak self] tmp, _, error in
+            DispatchQueue.main.async {
+                guard let self = self, let tmp = tmp, error == nil else {
+                    self?.wbToast("预览没打开，链接可能过期了，可以点刷新或下载")
+                    return
+                }
+                let name = res.name.isEmpty ? "文件" : res.name
+                let dest = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(name)
+                try? FileManager.default.removeItem(at: dest)
+                do {
+                    try FileManager.default.moveItem(at: tmp, to: dest)
+                } catch {
+                    self.wbToast("预览没打开：" + error.localizedDescription)
+                    return
+                }
+                self.previewFileURL = dest
+                let ql = QLPreviewController()
+                ql.dataSource = self
+                self.present(ql, animated: true, completion: nil)
+            }
+        }.resume()
+    }
+
+    func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
+        return previewFileURL == nil ? 0 : 1
+    }
+    func previewController(_ controller: QLPreviewController,
+                           previewItemAt index: Int) -> QLPreviewItem {
+        return (previewFileURL ?? URL(fileURLWithPath: "/")) as QLPreviewItem
+    }
+
+    // MARK: - 语音转文字（手机自带识别，转好存服务器）
+
+    private func transcribeVoice(message: Message) {
+        guard let res = message.resource, !res.url.isEmpty else { return }
+        SFSpeechRecognizer.requestAuthorization { [weak self] status in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard status == .authorized else {
+                    self.wbAlert("没开语音识别权限",
+                                 "在手机设置里给 WorkBear 打开语音识别权限，再长按语音转文字。")
+                    return
+                }
+                self.wbToast("正在转文字…")
+                guard let req = ImageLoader.request(for: res.url) else { return }
+                URLSession.shared.downloadTask(with: req) { tmp, _, error in
+                    guard let tmp = tmp, error == nil else {
+                        DispatchQueue.main.async { self.wbToast("语音没下下来，链接可能过期了") }
+                        return
+                    }
+                    let dest = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("voice-\(message.id).m4a")
+                    try? FileManager.default.removeItem(at: dest)
+                    try? FileManager.default.moveItem(at: tmp, to: dest)
+                    guard let recognizer = SFSpeechRecognizer(
+                        locale: Locale(identifier: "zh-CN")), recognizer.isAvailable else {
+                        DispatchQueue.main.async { self.wbToast("这台手机语音识别暂时用不了") }
+                        return
+                    }
+                    let request = SFSpeechURLRecognitionRequest(url: dest)
+                    recognizer.recognitionTask(with: request) { result, err in
+                        guard let result = result, result.isFinal else {
+                            if err != nil {
+                                DispatchQueue.main.async {
+                                    self.wbToast("没转出来，语音可能太短或太吵")
+                                }
+                            }
+                            return
+                        }
+                        let text = result.bestTranscription.formattedString
+                        DispatchQueue.main.async {
+                            if text.isEmpty {
+                                self.wbToast("没听清，没转出文字")
+                                return
+                            }
+                            for i in self.messages.indices where self.messages[i].id == message.id {
+                                self.messages[i].transcript = text
+                            }
+                            self.tableView.reloadData()
+                            APIClient.shared.saveTranscript(id: message.id, text: text) { _ in }
+                            self.wbToast("转好了，语音下面能看")
+                        }
+                    }
+                }.resume()
+            }
+        }
+    }
+}
