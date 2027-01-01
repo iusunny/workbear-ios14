@@ -10,6 +10,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     let isDM: Bool
     var showMenuButton = false
     var onMenuTap: (() -> Void)?
+    /// 搜索点词条定位：打开/回到窗口时滚到这条，搜索词高亮
+    var focusMessageId: String?
+    var focusQuery: String?
 
     private var messages: [Message] = []
     private var lastSeenId = ""
@@ -146,9 +149,15 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                 DispatchQueue.main.async {
                     guard let self = self else { return }
                     if case .success(let list) = result, !list.isEmpty {
+                        let prevLast = Int64(self.lastSeenId) ?? 0
+                        let employeeReplied = self.hasEmployeeReply(list, after: prevLast)
                         self.merge(list)
                         self.tableView.reloadData()
-                        self.scrollToBottom(animated: false)
+                        // 员工回复了自动滚到底；没有新回复别动位置（搜索定位不能被冲掉）
+                        if employeeReplied || self.forceScrollToBottomOnNextMessage {
+                            self.forceScrollToBottomOnNextMessage = false
+                            self.scrollToBottom(animated: false)
+                        }
                     }
                 }
             }
@@ -442,7 +451,77 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     @objc private func menuTapped() { onMenuTap?() }
 
     @objc private func searchTapped() {
-        navigationController?.pushViewController(SearchViewController(), animated: true)
+        // 群聊里搜群聊，单独窗口搜单独的
+        let scope = isDM ? (title ?? "单独窗口") : "群聊"
+        let vc = SearchViewController(channel: channel, scopeTitle: scope)
+        vc.onSelectMessage = { [weak self] msg, query in
+            guard let self = self else { return }
+            self.navigationController?.popToViewController(self, animated: true)
+            self.focusOnMessage(id: msg.id, query: query)
+        }
+        navigationController?.pushViewController(vc, animated: true)
+    }
+
+    private func isFocusMessage(_ msg: Message) -> Bool {
+        guard let fid = focusMessageId, !fid.isEmpty else { return false }
+        return msg.id == fid || msg.id.hasPrefix(fid + "-legacy")
+    }
+
+    /// 搜索点词条定位：已加载就直接滚过去高亮；没加载就拉它前后一窗再滚
+    func focusOnMessage(id: String, query: String?) {
+        focusMessageId = id
+        focusQuery = query
+        if messages.contains(where: { isFocusMessage($0) }) {
+            tableView.reloadData()
+            scrollToFocusMessage()
+            return
+        }
+        wbToast("正在定位…")
+        APIClient.shared.fetchMessages(channel: channel, since: "", limit: 300,
+                                       around: id) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                switch result {
+                case .success(let list):
+                    self.messages = []
+                    self.lastSeenId = ""
+                    self.hasMoreOlder = true
+                    self.merge(list)
+                    self.tableView.reloadData()
+                    self.view.layoutIfNeeded()
+                    self.tableView.alpha = 1
+                    self.scrollToFocusMessage()
+                case .failure(let e):
+                    self.wbToast("定位失败：" + e.message)
+                }
+            }
+        }
+    }
+
+    private func scrollToFocusMessage() {
+        guard let row = messages.firstIndex(where: { isFocusMessage($0) }) else {
+            wbToast("没找到这条消息")
+            return
+        }
+        tableView.layoutIfNeeded()
+        tableView.scrollToRow(at: IndexPath(row: row, section: 0),
+                              at: .middle, animated: false)
+        // 下一帧再钉一次，防图片卡高度算完位置漂移
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self,
+                  let r = self.messages.firstIndex(where: { self.isFocusMessage($0) })
+            else { return }
+            self.tableView.scrollToRow(at: IndexPath(row: r, section: 0),
+                                       at: .middle, animated: false)
+        }
+    }
+
+    /// 这批里有没有员工的新回复（老板自己的、系统、换链通知不算）
+    private func hasEmployeeReply(_ list: [Message], after prevLast: Int64) -> Bool {
+        return list.contains {
+            !$0.isMine && $0.kind != "system" && $0.kind != "resource_update"
+                && (Int64($0.id) ?? 0) > prevLast
+        }
     }
 
     @objc private func employeesUpdated() {
@@ -517,8 +596,11 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private func loadInitial() {
         // before 传最大值 = 最新 300 条，往上滑再一页页翻旧的。以前只给最新100条，
         // 长轮询再一批批往后补，看起来就是一打开从头开始滚。
-        APIClient.shared.fetchMessages(channel: channel, since: "", limit: 300,
-                                       before: String(Int64.max)) { [weak self] result in
+        let focusId = focusMessageId ?? ""
+        APIClient.shared.fetchMessages(
+            channel: channel, since: "", limit: 300,
+            before: focusId.isEmpty ? String(Int64.max) : "",
+            around: focusId) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 switch result {
@@ -527,12 +609,16 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                     self.tableView.reloadData()
                     self.view.layoutIfNeeded()
                     self.tableView.layoutIfNeeded()
-                    self.scrollToBottom(animated: false)
                     self.didInitialLoad = true
                     self.tableView.alpha = 1
-                    // 下一帧再钉一次底，防图片卡片高度算完后位置漂移
-                    DispatchQueue.main.async { [weak self] in
-                        self?.scrollToBottom(animated: false)
+                    if self.focusMessageId != nil {
+                        self.scrollToFocusMessage()
+                    } else {
+                        self.scrollToBottom(animated: false)
+                        // 下一帧再钉一次底，防图片卡片高度算完后位置漂移
+                        DispatchQueue.main.async { [weak self] in
+                            self?.scrollToBottom(animated: false)
+                        }
                     }
                     self.startPolling()
                 case .failure(let e):
@@ -556,13 +642,13 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                 switch result {
                 case .success(let list):
                     if !list.isEmpty {
-                        let wasAtBottom = self.isNearBottom()
+                        let prevLast = Int64(self.lastSeenId) ?? 0
+                        let employeeReplied = self.hasEmployeeReply(list, after: prevLast)
                         let added = self.merge(list)
                         if added > 0 || !list.isEmpty {
                             self.tableView.reloadData()
-                            // 自己发的消息推回来必滚到底；别人发的只有本来在底部才跟滚，
-                            // 免得老板翻历史时被拽走。
-                            if wasAtBottom || self.forceScrollToBottomOnNextMessage {
+                            // 自己发的推回来滚到底；员工回复也自动滚到底（老板定的）
+                            if employeeReplied || self.forceScrollToBottomOnNextMessage {
                                 self.forceScrollToBottomOnNextMessage = false
                                 self.scrollToBottom(animated: true)
                             }
@@ -704,7 +790,8 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         let avatarURL = msg.avatarURL ?? (msg.isMine
             ? EmployeeStore.shared.ownerAvatarURL
             : EmployeeStore.shared.employee(named: msg.displayName)?.avatarURL)
-        cell.configure(message: msg, quoteText: quoteText(for: msg), avatarURL: avatarURL)
+        cell.configure(message: msg, quoteText: quoteText(for: msg), avatarURL: avatarURL,
+                       highlighted: isFocusMessage(msg), highlightQuery: focusQuery)
         cell.onDownload = { [weak self] in
             guard let res = msg.resource else { return }
             DownloadManager.shared.enqueue(resource: res)

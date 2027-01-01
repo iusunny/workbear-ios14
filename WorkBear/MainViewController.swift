@@ -124,6 +124,13 @@ final class MainViewController: UIViewController {
     }
 
     @objc private func searchTapped() {
-        navigationController?.pushViewController(SearchViewController(), animated: true)
+        // 群聊里搜只搜群聊；点词条回到群聊定位到那条
+        let vc = SearchViewController(channel: "group", scopeTitle: "群聊")
+        vc.onSelectMessage = { [weak self] msg, query in
+            guard let self = self else { return }
+            self.navigationController?.popToViewController(self, animated: true)
+            self.groupChat.focusOnMessage(id: msg.id, query: query)
+        }
+        navigationController?.pushViewController(vc, animated: true)
     }
 }

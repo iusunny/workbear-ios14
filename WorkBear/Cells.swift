@@ -152,6 +152,7 @@ final class MessageCell: UITableViewCell {
         onTapLink = nil
         bodyLinks = []
         textLabel2.attributedText = nil
+        contentView.backgroundColor = .clear
         mediaImageView.image = nil
         avatarView.image = nil
         coverFallbackLabel.isHidden = true
@@ -169,7 +170,8 @@ final class MessageCell: UITableViewCell {
     }
 
     /// 正文排版：网址标蓝加下划线，并记下每段网址的位置供点选
-    private func setBodyText(_ body: String?, color: UIColor = .black) {
+    private func setBodyText(_ body: String?, color: UIColor = .black,
+                             highlight: String? = nil) {
         bodyLinks = []
         guard let body = body, !body.isEmpty else {
             textLabel2.attributedText = nil
@@ -199,6 +201,24 @@ final class MessageCell: UITableViewCell {
                      .underlineStyle: NSUnderlineStyle.single.rawValue],
                     range: range)
                 bodyLinks.append((range: range, url: url))
+            }
+        }
+        // 搜索定位：搜索词黄底高亮，一眼看到
+        if let highlight = highlight, !highlight.isEmpty {
+            let ns = body as NSString
+            var searchRange = NSRange(location: 0, length: ns.length)
+            while searchRange.length > 0 {
+                let found = ns.range(of: highlight, options: .caseInsensitive,
+                                     range: searchRange)
+                if found.location == NSNotFound { break }
+                attr.addAttributes(
+                    [.backgroundColor: UIColor.systemYellow,
+                     .foregroundColor: UIColor.black,
+                     .font: UIFont.boldSystemFont(ofSize: 16)],
+                    range: found)
+                let next = found.location + max(found.length, 1)
+                if next >= ns.length { break }
+                searchRange = NSRange(location: next, length: ns.length - next)
             }
         }
         textLabel2.attributedText = attr
@@ -232,7 +252,10 @@ final class MessageCell: UITableViewCell {
         }
     }
 
-    func configure(message: Message, quoteText: String?, avatarURL: String?) {
+    func configure(message: Message, quoteText: String?, avatarURL: String?,
+                   highlighted: Bool = false, highlightQuery: String? = nil) {
+        contentView.backgroundColor = highlighted
+            ? UIColor.systemYellow.withAlphaComponent(0.28) : .clear
         self.message = message
         self.quoteText = quoteText
 
@@ -274,7 +297,8 @@ final class MessageCell: UITableViewCell {
         let res = message.resource
         let body = message.displayText
         let showText = !body.isEmpty && body != (res?.name ?? "")
-        setBodyText(showText ? body : nil)
+        setBodyText(showText ? body : nil,
+                    highlight: highlighted ? highlightQuery : nil)
         textLabel2.isHidden = !showText
 
         if let res = res, !res.url.isEmpty {

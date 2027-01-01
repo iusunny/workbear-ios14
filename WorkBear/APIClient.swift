@@ -233,11 +233,12 @@ final class APIClient {
     // MARK: - 消息
 
     func fetchMessages(channel: String, since: String, limit: Int = 100,
-                       before: String = "",
+                       before: String = "", around: String = "",
                        completion: @escaping (Result<[Message], APIError>) -> Void) {
         var q: [String: String] = ["channel": channel, "limit": String(limit)]
         if !since.isEmpty { q["since"] = since }
         if !before.isEmpty { q["before"] = before }
+        if !around.isEmpty { q["around"] = around }
         raw(path: "/api/messages", query: q) { result in
             completion(self.parseMessages(result))
         }
@@ -293,8 +294,10 @@ final class APIClient {
         }
     }
 
-    func search(query: String, completion: @escaping (Result<[Message], APIError>) -> Void) {
-        raw(path: "/api/search", query: ["q": query]) { result in
+    /// 按窗口搜：群聊只搜群聊，单独窗口只搜那个单独窗口
+    func search(query: String, channel: String,
+                completion: @escaping (Result<[Message], APIError>) -> Void) {
+        raw(path: "/api/search", query: ["q": query, "channel": channel]) { result in
             completion(self.parseMessages(result))
         }
     }

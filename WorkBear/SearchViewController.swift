@@ -1,20 +1,35 @@
 import UIKit
 
-/// 搜索聊天记录
+/// 搜索聊天记录：从哪个窗口进来就只搜哪个窗口
+/// （群聊搜群聊，单独窗口搜单独的），搜索词高亮，点词条定位到原消息。
 final class SearchViewController: UIViewController, UITableViewDataSource, UITableViewDelegate,
     UISearchBarDelegate {
+
+    let channel: String
+    let scopeTitle: String
+    /// 点词条时回调（回到原窗口定位）；没设就自己推一个定位好的窗口
+    var onSelectMessage: ((Message, String) -> Void)?
 
     private let searchBar = UISearchBar()
     private let tableView = UITableView()
     private let emptyLabel = UILabel()
     private var results: [Message] = []
+    private var currentQuery = ""
+
+    init(channel: String, scopeTitle: String) {
+        self.channel = channel
+        self.scopeTitle = scopeTitle
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "搜索记录"
         view.backgroundColor = UIColor.white
 
-        searchBar.placeholder = "输入关键词搜聊天记录"
+        searchBar.placeholder = "在\(scopeTitle)里搜"
         searchBar.delegate = self
         searchBar.returnKeyType = .search
         searchBar.translatesAutoresizingMaskIntoConstraints = false
@@ -26,7 +41,8 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
         tableView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tableView)
 
-        emptyLabel.text = "输入关键词，点搜索"
+        emptyLabel.text = "输入关键词，点搜索\n只搜\(scopeTitle)里的记录"
+        emptyLabel.numberOfLines = 0
         emptyLabel.textColor = UIColor.gray
         emptyLabel.textAlignment = .center
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -56,18 +72,22 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
     func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
         let q = (searchBar.text ?? "").trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return }
+        currentQuery = q
         searchBar.resignFirstResponder()
         emptyLabel.text = "正在搜…"
         emptyLabel.isHidden = false
-        APIClient.shared.search(query: q) { [weak self] result in
+        APIClient.shared.search(query: q, channel: channel) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 switch result {
                 case .success(let list):
-                    self.results = list
+                    // 服务器已按窗口过滤，这里再兜一层，绝不混进别的窗口
+                    self.results = list.filter { $0.channel == self.channel }
                     self.tableView.reloadData()
-                    self.emptyLabel.isHidden = !list.isEmpty
-                    if list.isEmpty { self.emptyLabel.text = "没搜到「\(q)」" }
+                    self.emptyLabel.isHidden = !self.results.isEmpty
+                    if self.results.isEmpty {
+                        self.emptyLabel.text = "\(self.scopeTitle)里没搜到「\(q)」"
+                    }
                 case .failure(let e):
                     self.emptyLabel.isHidden = false
                     self.emptyLabel.text = "搜索失败：" + e.message
@@ -80,25 +100,55 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
         return results.count
     }
 
+    /// 正文片段：搜索词在长文深处时截到词附近，不然高亮看不见
+    private func snippet(body: String, query: String) -> String {
+        let ns = body as NSString
+        let found = ns.range(of: query, options: .caseInsensitive)
+        guard found.location != NSNotFound, ns.length > 120 else { return body }
+        let start = max(0, found.location - 40)
+        let end = min(ns.length, found.location + found.length + 80)
+        var text = ns.substring(with: NSRange(location: start, length: end - start))
+        if start > 0 { text = "…" + text }
+        if end < ns.length { text += "…" }
+        return text
+    }
+
+    /// 搜索词黄底高亮（所有出现处）
+    private func highlightedText(_ body: String, query: String) -> NSAttributedString {
+        let attr = NSMutableAttributedString(
+            string: body,
+            attributes: [.font: UIFont.systemFont(ofSize: 16),
+                         .foregroundColor: UIColor.black])
+        guard !query.isEmpty else { return attr }
+        let ns = body as NSString
+        var searchRange = NSRange(location: 0, length: ns.length)
+        while searchRange.length > 0 {
+            let found = ns.range(of: query, options: .caseInsensitive, range: searchRange)
+            if found.location == NSNotFound { break }
+            attr.addAttributes(
+                [.backgroundColor: UIColor.systemYellow,
+                 .foregroundColor: UIColor.black,
+                 .font: UIFont.boldSystemFont(ofSize: 16)],
+                range: found)
+            let next = found.location + max(found.length, 1)
+            if next >= ns.length { break }
+            searchRange = NSRange(location: next, length: ns.length - next)
+        }
+        return attr
+    }
+
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "SearchCell", for: indexPath)
         let msg = results[indexPath.row]
-        let channelName: String
-        if msg.channel == "group" {
-            channelName = "群聊"
-        } else if msg.channel.hasPrefix("dm:") {
-            channelName = "和" + String(msg.channel.dropFirst(3)) + "的私聊"
-        } else {
-            channelName = msg.channel
-        }
         var body = msg.displayText
         if body.isEmpty, let res = msg.resource {
             body = "[\(res.mediaKind)] " + res.name
         }
         if msg.recalled { body = "这条消息撤回了" }
-        cell.textLabel?.text = body
+        cell.textLabel?.attributedText = highlightedText(
+            snippet(body: body, query: currentQuery), query: currentQuery)
         cell.textLabel?.numberOfLines = 2
-        cell.detailTextLabel?.text = "\(msg.displayName) · \(channelName) · \(WBFormat.time(msg.ts))"
+        cell.detailTextLabel?.text = "\(msg.displayName) · \(scopeTitle) · \(WBFormat.time(msg.ts))"
         cell.detailTextLabel?.textColor = UIColor.gray
         return cell
     }
@@ -106,16 +156,15 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
         let msg = results[indexPath.row]
-        // 点结果跳到对应窗口
-        let vc: ChatViewController
-        if msg.channel == "group" {
-            vc = ChatViewController(channel: "group", title: "群聊", isDM: false)
-        } else if msg.channel.hasPrefix("dm:") {
-            let name = String(msg.channel.dropFirst(3))
-            vc = ChatViewController(channel: msg.channel, title: name, isDM: true)
-        } else {
+        if let onSelectMessage = onSelectMessage {
+            onSelectMessage(msg, currentQuery)
             return
         }
+        // 没回调就推一个窗口，打开直接定位到这条
+        let isDM = channel.hasPrefix("dm:")
+        let vc = ChatViewController(channel: channel, title: scopeTitle, isDM: isDM)
+        vc.focusMessageId = msg.id
+        vc.focusQuery = currentQuery
         navigationController?.pushViewController(vc, animated: true)
     }
 }
