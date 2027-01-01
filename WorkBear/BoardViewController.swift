@@ -622,6 +622,18 @@ final class BoardDetailViewController: UIViewController {
         stack.addArrangedSubview(detailLabel)
 
         if !task.isFinished {
+            // 催办（老板2027-01-02定）：点一下立刻叫醒负责人干活，
+            // 换链活另外有一分钟自动催办，这个是手动催任何任务。
+            let nudgeButton = UIButton(type: .system)
+            nudgeButton.setTitle("催办", for: .normal)
+            nudgeButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: 16)
+            nudgeButton.backgroundColor = UIColor.systemOrange
+            nudgeButton.setTitleColor(.white, for: .normal)
+            nudgeButton.layer.cornerRadius = 10
+            nudgeButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
+            nudgeButton.addTarget(self, action: #selector(nudgeTapped), for: .touchUpInside)
+            stack.addArrangedSubview(nudgeButton)
+
             let doneButton = UIButton(type: .system)
             doneButton.setTitle("标记完成", for: .normal)
             doneButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: 16)
@@ -642,6 +654,20 @@ final class BoardDetailViewController: UIViewController {
             cancelButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
             cancelButton.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
             stack.addArrangedSubview(cancelButton)
+        }
+    }
+
+    @objc private func nudgeTapped() {
+        APIClient.shared.nudgeBoardTask(id: task.id) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                switch result {
+                case .success:
+                    self.wbToast("已催办" + (self.task.assignee.isEmpty ? "" : " " + self.task.assignee))
+                case .failure(let e):
+                    self.wbAlert("催办没发出去", e.message)
+                }
+            }
         }
     }
 

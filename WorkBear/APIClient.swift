@@ -355,6 +355,17 @@ final class APIClient {
         }
     }
 
+    func nudgeBoardTask(id: String,
+                        completion: @escaping (Result<Void, APIError>) -> Void) {
+        raw(path: "/api/board/nudge", method: "POST",
+            body: ["id": Int(id) ?? id]) { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success: completion(.success(()))
+            }
+        }
+    }
+
     func updateBoardTask(id: String, status: String,
                          completion: @escaping (Result<Void, APIError>) -> Void) {
         raw(path: "/api/board/update", method: "POST",
