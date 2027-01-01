@@ -285,6 +285,30 @@ final class APIClient {
         }
     }
 
+    /// 查自己消息被谁看过（已读刷新）
+    func fetchReadStatus(ids: [String],
+                         completion: @escaping ([String: [String]]) -> Void) {
+        raw(path: "/api/messages/read-status", method: "POST",
+            body: ["ids": ids.compactMap { Int($0) }]) { result in
+            var out: [String: [String]] = [:]
+            if case .success(let data) = result,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let reads = obj["reads"] as? [String: Any] {
+                for (k, v) in reads { out[k] = (v as? [String]) ?? [] }
+            }
+            completion(out)
+        }
+    }
+
+    /// 语音转好的文字存服务器，下次打开还在、能搜
+    func saveTranscript(id: String, text: String,
+                        completion: @escaping (Bool) -> Void) {
+        raw(path: "/api/messages/transcript", method: "POST",
+            body: ["id": Int(id) ?? id, "text": text]) { result in
+            if case .success = result { completion(true) } else { completion(false) }
+        }
+    }
+
     func recallMessage(id: String, completion: @escaping (Result<Void, APIError>) -> Void) {
         raw(path: "/api/messages/recall", method: "POST", body: ["id": Int(id) ?? id]) { result in
             switch result {
