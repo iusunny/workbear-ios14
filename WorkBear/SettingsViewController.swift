@@ -29,7 +29,7 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
                              placeholder: wbAvatarPlaceholder(name: "我", size: 88))
     }
 
-    func numberOfSections(in tableView: UITableView) -> Int { return 5 }
+    func numberOfSections(in tableView: UITableView) -> Int { return 6 }
 
     func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
         switch section {
@@ -37,7 +37,8 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
         case 1: return "服务器"
         case 2: return "记录备份"
         case 3: return "手势解锁"
-        default: return "账号"
+        case 4: return "账号"
+        default: return "聊天外观"
         }
     }
 
@@ -46,6 +47,7 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
         case 0: return 1
         case 2: return 1
         case 4: return 3
+        case 5: return 2
         default: return 2
         }
     }
@@ -125,6 +127,17 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
             cell.detailTextLabel?.text = "改登录用的密码，旧密码作废，这台不用重新登录"
             cell.detailTextLabel?.textColor = UIColor.gray
             cell.accessoryType = .disclosureIndicator
+        case (5, 0):
+            cell.selectionStyle = .none
+            cell.textLabel?.text = "聊天背景"
+            cell.detailTextLabel?.text = "在聊天窗口右上角三点菜单里设：本地/在线图片和视频都行"
+            cell.detailTextLabel?.textColor = UIColor.gray
+            cell.detailTextLabel?.numberOfLines = 0
+        case (5, 1):
+            cell.textLabel?.text = "聊天字号"
+            cell.detailTextLabel?.text = "现在 \(Int(WBAppearance.fontSize)) 号，点这里换"
+            cell.detailTextLabel?.textColor = UIColor.gray
+            cell.accessoryType = .disclosureIndicator
         default:
             cell.textLabel?.text = "退出登录"
             cell.textLabel?.textColor = WBColor.danger
@@ -149,6 +162,12 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
             changePasswordTapped()
         case (4, 2):
             confirmLogout()
+        case (5, 1):
+            let sizes: [CGFloat] = [14, 16, 18, 20, 22]
+            let i = sizes.firstIndex(of: WBAppearance.fontSize) ?? 1
+            WBAppearance.fontSize = sizes[(i + 1) % sizes.count]
+            tableView.reloadData()
+            wbToast("字号换成 \(Int(WBAppearance.fontSize)) 号")
         default:
             break
         }
