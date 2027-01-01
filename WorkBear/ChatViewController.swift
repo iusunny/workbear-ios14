@@ -44,6 +44,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private var readTimer: Timer?
     private var previewFileURL: URL?
     private var bgPickerKind = "image"
+    private var pickingBgAudio = false
     private let inputContainer = UIView()
     private var inputBottomConstraint: NSLayoutConstraint!
     private let mentionScroll = UIScrollView()
@@ -1316,6 +1317,14 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     func documentPicker(_ controller: UIDocumentPickerViewController,
                         didPickDocumentsAt urls: [URL]) {
         guard let url = urls.first else { return }
+        if pickingBgAudio {
+            pickingBgAudio = false
+            wbToast("正在设背景声音…")
+            WBAppearance.setLocalAudio(from: url) { [weak self] ok in
+                self?.wbToast(ok ? "背景声音设好了，和画面分开播" : "背景声音没设成，换一个文件试试")
+            }
+            return
+        }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url) else {
@@ -1589,6 +1598,21 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         sheet.addAction(UIAlertAction(title: "背景变暗程度", style: .default) { [weak self] _ in
             self?.dimTapped()
         })
+        sheet.addAction(UIAlertAction(title: "背景声音单独选（本地音频/视频）", style: .default) { [weak self] _ in
+            self?.pickBgAudio()
+        })
+        sheet.addAction(UIAlertAction(title: "在线背景声音链接", style: .default) { [weak self] _ in
+            self?.onlineBgAudioTapped()
+        })
+        if WBAppearance.hasSeparateAudio {
+            sheet.addAction(UIAlertAction(title: "清除单独背景声音", style: .destructive) { [weak self] _ in
+                WBAppearance.clearSeparateAudio()
+                self?.wbToast("单独背景声音清除了")
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "聊天字体", style: .default) { [weak self] _ in
+            self?.fontFamilyTapped()
+        })
         sheet.addAction(UIAlertAction(title: "聊天字号", style: .default) { [weak self] _ in
             self?.fontSizeTapped()
         })
@@ -1673,6 +1697,56 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             self?.wbToast(end > 0 ? "背景只循环 \(start) 到 \(end) 秒" : "背景整段循环")
         })
         present(alert, animated: true, completion: nil)
+    }
+
+    private func pickBgAudio() {
+        pickingBgAudio = true
+        let picker = UIDocumentPickerViewController(
+            documentTypes: ["public.audio", "public.movie"], in: .import)
+        picker.delegate = self
+        present(picker, animated: true, completion: nil)
+    }
+
+    private func onlineBgAudioTapped() {
+        let alert = UIAlertController(
+            title: "在线背景声音链接",
+            message: "粘贴音频或视频直链，只取声音播，和背景画面分开自由组合。下载缓存到 App 里。",
+            preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = "https://…/sound.mp3"
+            field.keyboardType = .URL
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        alert.addAction(UIAlertAction(title: "设为背景声音", style: .default) { [weak self, weak alert] _ in
+            let text = (alert?.textFields?.first?.text ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            self?.wbToast("正在下载背景声音…")
+            WBAppearance.setOnlineAudio(urlString: text) { _, msg in
+                self?.wbToast(msg)
+            }
+        })
+        present(alert, animated: true, completion: nil)
+    }
+
+    private func fontFamilyTapped() {
+        let sheet = UIAlertController(title: "聊天字体",
+                                      message: "内置字体，不用下载",
+                                      preferredStyle: .actionSheet)
+        for choice in WBAppearance.fontChoices {
+            let mark = WBAppearance.fontName == choice.name ? " ✓" : ""
+            sheet.addAction(UIAlertAction(title: choice.label + mark, style: .default) { _ in
+                WBAppearance.fontName = choice.name
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = view
+            pop.sourceRect = CGRect(x: view.bounds.width - 40, y: 60, width: 1, height: 1)
+        }
+        present(sheet, animated: true, completion: nil)
     }
 
     private func dimTapped() {
