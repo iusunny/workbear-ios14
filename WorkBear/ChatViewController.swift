@@ -2,7 +2,7 @@ import UIKit
 import AVFoundation
 
 /// 聊天窗口：群聊和 DM 共用。channel = "group" 或 "dm:员工名"
-final class ChatViewController: UIViewController, UITableViewDataSource, UITableViewDelegate,
+final class ChatViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate,
     UITextViewDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate,
     UIDocumentPickerDelegate, AVAudioRecorderDelegate {
 
@@ -102,6 +102,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         view.addSubview(tableView)
 
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:)))
+        longPress.delegate = self
         tableView.addGestureRecognizer(longPress)
 
         let tapBlank = UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard))
@@ -761,8 +762,10 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     }
 
     private func quoteText(for message: Message) -> String? {
-        guard let qid = message.quoteId,
-              let quoted = messages.first(where: { $0.id == qid }) else { return nil }
+        guard let qid = message.quoteId else { return nil }
+        guard let quoted = messages.first(where: { $0.id == qid }) else {
+            return "引用消息（点这里定位原消息）"
+        }
         let body: String
         if quoted.recalled {
             body = "这条消息撤回了"
@@ -813,6 +816,10 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         }
         cell.onTapVoice = { [weak self] in
             self?.playVoice(message: msg)
+        }
+        cell.onTapQuote = { [weak self] in
+            guard let qid = msg.quoteId else { return }
+            self?.focusOnMessage(id: qid, query: nil)
         }
         cell.onTapLink = { url in
             UIApplication.shared.open(url, options: [:], completionHandler: nil)
@@ -905,6 +912,16 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         }
     }
 
+    // 长按在文字上是选字，不弹菜单；长按气泡其他地方才出收藏/引用菜单
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer is UILongPressGestureRecognizer,
+           touch.view is UITextView, touch.view !== textView {
+            return false
+        }
+        return true
+    }
+
     @objc private func longPressed(_ gesture: UILongPressGestureRecognizer) {
         guard gesture.state == .began else { return }
         let point = gesture.location(in: tableView)
@@ -936,13 +953,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         })
         }
         if !msg.displayText.isEmpty {
-            sheet.addAction(UIAlertAction(title: "选字复制", style: .default) { [weak self] _ in
-                guard let self = self else { return }
-                let vc = SelectCopyViewController(body: msg.displayText)
-                let nav = UINavigationController(rootViewController: vc)
-                self.present(nav, animated: true)
-            })
-            sheet.addAction(UIAlertAction(title: "复制整条", style: .default) { _ in
+            sheet.addAction(UIAlertAction(title: "复制文字", style: .default) { _ in
                 UIPasteboard.general.string = msg.displayText
             })
         }
@@ -1447,47 +1458,3 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     }
 }
 
-/// 选字复制：整条文字放进可选中文本框，长按拖选一部分，再点系统「拷贝」。
-final class SelectCopyViewController: UIViewController {
-    private let body: String
-    init(body: String) { self.body = body; super.init(nibName: nil, bundle: nil) }
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        title = "选字复制"
-        view.backgroundColor = .white
-        navigationItem.leftBarButtonItem = UIBarButtonItem(
-            title: "关闭", style: .plain, target: self, action: #selector(closeTapped))
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
-            title: "复制整条", style: .plain, target: self, action: #selector(copyAllTapped))
-        let hint = UILabel()
-        hint.text = "长按文字，拖动两头选你要的那段，再点「拷贝」"
-        hint.font = UIFont.systemFont(ofSize: 14)
-        hint.textColor = .gray
-        hint.numberOfLines = 0
-        hint.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(hint)
-        let textView = UITextView()
-        textView.text = body
-        textView.font = UIFont.systemFont(ofSize: 17)
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.dataDetectorTypes = [.link]
-        textView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(textView)
-        NSLayoutConstraint.activate([
-            hint.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            hint.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            hint.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            textView.topAnchor.constraint(equalTo: hint.bottomAnchor, constant: 8),
-            textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
-            textView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
-            textView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8)
-        ])
-    }
-    @objc private func closeTapped() { dismiss(animated: true) }
-    @objc private func copyAllTapped() {
-        UIPasteboard.general.string = body
-        wbToast("整条复制好了")
-    }
-}

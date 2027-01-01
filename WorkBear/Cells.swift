@@ -2,20 +2,21 @@ import UIKit
 
 // MARK: - 聊天消息格子（手动排版，高度自己算）
 
-final class MessageCell: UITableViewCell {
+final class MessageCell: UITableViewCell, UITextViewDelegate {
     static let reuseId = "MessageCell"
 
     var onTapResource: (() -> Void)?
     var onDownload: (() -> Void)?
     var onTapVoice: (() -> Void)?
     var onTapLink: ((URL) -> Void)?
+    var onTapQuote: (() -> Void)?
 
     private let avatarView = UIImageView()
     private let nameLabel = UILabel()
     private let timeLabel = UILabel()
     private let bubbleView = UIView()
     private let quoteLabel = UILabel()
-    private let textLabel2 = UILabel()
+    private let textLabel2 = UITextView()
     private let resourceContainer = UIView()
     private let mediaImageView = UIImageView()
     private let playIconView = UIImageView()
@@ -60,14 +61,23 @@ final class MessageCell: UITableViewCell {
         quoteLabel.backgroundColor = UIColor.black.withAlphaComponent(0.06)
         quoteLabel.layer.cornerRadius = 6
         quoteLabel.layer.masksToBounds = true
+        quoteLabel.isUserInteractionEnabled = true
+        quoteLabel.addGestureRecognizer(
+            UITapGestureRecognizer(target: self, action: #selector(quoteTapped)))
         bubbleView.addSubview(quoteLabel)
 
+        // 正文可双击选字：双击出两头拉的选区，拖好点拷贝；网址照样能点
         textLabel2.font = UIFont.systemFont(ofSize: 16)
-        textLabel2.numberOfLines = 0
-        // 正文里的网址能点：蓝色下划线 + 点选命中判断（见 textTapped）
-        textLabel2.isUserInteractionEnabled = true
-        textLabel2.addGestureRecognizer(
-            UITapGestureRecognizer(target: self, action: #selector(textTapped(_:))))
+        textLabel2.isEditable = false
+        textLabel2.isSelectable = true
+        textLabel2.isScrollEnabled = false
+        textLabel2.backgroundColor = .clear
+        textLabel2.textContainerInset = .zero
+        textLabel2.textContainer.lineFragmentPadding = 0
+        textLabel2.delegate = self
+        textLabel2.linkTextAttributes = [
+            .foregroundColor: UIColor.systemBlue,
+            .underlineStyle: NSUnderlineStyle.single.rawValue]
         bubbleView.addSubview(textLabel2)
 
         resourceContainer.layer.cornerRadius = 8
@@ -150,8 +160,10 @@ final class MessageCell: UITableViewCell {
         onDownload = nil
         onTapVoice = nil
         onTapLink = nil
+        onTapQuote = nil
         bodyLinks = []
         textLabel2.attributedText = nil
+        textLabel2.selectedTextRange = nil
         contentView.backgroundColor = .clear
         mediaImageView.image = nil
         avatarView.image = nil
@@ -160,6 +172,7 @@ final class MessageCell: UITableViewCell {
     }
 
     @objc private func downloadTapped() { onDownload?() }
+    @objc private func quoteTapped() { onTapQuote?() }
 
     @objc private func resourceTapped() {
         if message?.resource?.mediaKind == "voice" {
@@ -198,7 +211,8 @@ final class MessageCell: UITableViewCell {
                       url.host != nil else { continue }
                 attr.addAttributes(
                     [.foregroundColor: UIColor.systemBlue,
-                     .underlineStyle: NSUnderlineStyle.single.rawValue],
+                     .underlineStyle: NSUnderlineStyle.single.rawValue,
+                     .link: url],
                     range: range)
                 bodyLinks.append((range: range, url: url))
             }
@@ -224,32 +238,14 @@ final class MessageCell: UITableViewCell {
         textLabel2.attributedText = attr
     }
 
-    @objc private func textTapped(_ gesture: UITapGestureRecognizer) {
-        guard !bodyLinks.isEmpty, let attr = textLabel2.attributedText else { return }
-        // 用和 UILabel 一样的排版算点中了第几个字，再看落不落在网址段里
-        let storage = NSTextStorage(attributedString: attr)
-        let manager = NSLayoutManager()
-        storage.addLayoutManager(manager)
-        let container = NSTextContainer(size: textLabel2.bounds.size)
-        container.lineFragmentPadding = 0
-        container.maximumNumberOfLines = textLabel2.numberOfLines
-        container.lineBreakMode = textLabel2.lineBreakMode
-        manager.addTextContainer(container)
-        let point = gesture.location(in: textLabel2)
-        let glyph = manager.glyphIndex(for: point, in: container)
-        let charIndex = manager.characterIndexForGlyph(at: glyph)
-        // 点在行尾空白处 glyphIndex 会贴到最近的字，校验点确实在该字形框内
-        let glyphRect = manager.boundingRect(
-            forGlyphRange: NSRange(location: glyph, length: 1), in: container)
-        guard glyphRect.insetBy(dx: -2, dy: -4).contains(point) else { return }
-        for link in bodyLinks where NSLocationInRange(charIndex, link.range) {
-            if let onTapLink = onTapLink {
-                onTapLink(link.url)
-            } else {
-                UIApplication.shared.open(link.url, options: [:], completionHandler: nil)
-            }
-            return
+    func textView(_ textView: UITextView, shouldInteractWith URL: URL,
+                  in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
+        if let onTapLink = onTapLink {
+            onTapLink(URL)
+        } else {
+            UIApplication.shared.open(URL, options: [:], completionHandler: nil)
         }
+        return false
     }
 
     func configure(message: Message, quoteText: String?, avatarURL: String?,
@@ -470,7 +466,7 @@ final class MessageCell: UITableViewCell {
                 options: [.usesLineFragmentOrigin],
                 attributes: [.font: UIFont.systemFont(ofSize: 16)], context: nil)
             m.textW = ceil(rect.width)
-            m.textH = ceil(rect.height)
+            m.textH = ceil(rect.height) + 4
         }
 
         if let res = res, !res.url.isEmpty {
