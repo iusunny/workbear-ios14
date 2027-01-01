@@ -83,6 +83,8 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
     private let expiredLabel = UILabel()
     private let coverFallbackLabel = UILabel()  // 封面没加载出来时显示文件名+大小，别纯黑
     private let systemLabel = UILabel()
+    private let transcriptLabel = UILabel()
+    private let readLabel = UILabel()
 
     private var message: Message?
     private var quoteText: String?
@@ -124,7 +126,7 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
         // 正文可双击选字：双击出两头拉的选区，拖好点拷贝；网址照样能点。
         // 长按正文出收藏/引用菜单（MessageTextView 里关了系统长按选字）
         textLabel2.onLongPress = { [weak self] in self?.onLongPress?() }
-        textLabel2.font = UIFont.systemFont(ofSize: 16)
+        textLabel2.font = UIFont.systemFont(ofSize: WBAppearance.fontSize)
         textLabel2.isEditable = false
         textLabel2.isSelectable = true
         textLabel2.isScrollEnabled = false
@@ -202,6 +204,16 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
         resourceContainer.addGestureRecognizer(tap)
         resourceContainer.isUserInteractionEnabled = true
 
+        transcriptLabel.font = UIFont.systemFont(ofSize: 14)
+        transcriptLabel.textColor = UIColor.darkGray
+        transcriptLabel.numberOfLines = 0
+        bubbleView.addSubview(transcriptLabel)
+
+        readLabel.font = UIFont.systemFont(ofSize: 11)
+        readLabel.textColor = UIColor.gray
+        readLabel.textAlignment = .right
+        contentView.addSubview(readLabel)
+
         systemLabel.font = UIFont.systemFont(ofSize: 12)
         systemLabel.textColor = UIColor.gray
         systemLabel.textAlignment = .center
@@ -250,7 +262,7 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
         }
         let attr = NSMutableAttributedString(
             string: body,
-            attributes: [.font: UIFont.systemFont(ofSize: 16),
+            attributes: [.font: UIFont.systemFont(ofSize: WBAppearance.fontSize),
                          .foregroundColor: color])
         // http(s):// 开头和 www. 开头的都算网址，www. 的补 https:// 再打开
         let pattern = "(?:https?://|www\\.)[^\\s<>\"'，。；：、）】]+"
@@ -286,7 +298,7 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
                 attr.addAttributes(
                     [.backgroundColor: UIColor.systemYellow,
                      .foregroundColor: UIColor.black,
-                     .font: UIFont.boldSystemFont(ofSize: 16)],
+                     .font: UIFont.boldSystemFont(ofSize: WBAppearance.fontSize)],
                     range: found)
                 let next = found.location + max(found.length, 1)
                 if next >= ns.length { break }
@@ -330,7 +342,26 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
         avatarView.wbLoad(urlString: avatarURL,
                           placeholder: wbAvatarPlaceholder(name: message.displayName, size: 72))
 
-        bubbleView.backgroundColor = message.isMine ? WBColor.bubbleMine : WBColor.bubbleOther
+        bubbleView.backgroundColor = (message.isMine ? WBColor.bubbleMine : WBColor.bubbleOther)
+            .withAlphaComponent(WBAppearance.hasBackground ? 0.92 : 1)
+        nameLabel.textColor = WBAppearance.hasBackground ? .white : UIColor.darkGray
+        timeLabel.textColor = WBAppearance.hasBackground ? UIColor.white.withAlphaComponent(0.9) : UIColor.gray
+        readLabel.textColor = WBAppearance.hasBackground ? UIColor.white.withAlphaComponent(0.9) : UIColor.gray
+        if message.isMine && !message.recalled {
+            readLabel.isHidden = false
+            readLabel.text = message.readBy.isEmpty ? "未读"
+                : "已读 " + message.readBy.joined(separator: "、")
+        } else {
+            readLabel.isHidden = true
+        }
+        if !message.transcript.isEmpty {
+            transcriptLabel.isHidden = false
+            transcriptLabel.text = "转文字：" + message.transcript
+            transcriptLabel.font = UIFont.systemFont(ofSize: max(13, WBAppearance.fontSize - 2))
+        } else {
+            transcriptLabel.isHidden = true
+            transcriptLabel.text = nil
+        }
 
         if message.recalled {
             setBodyText("这条消息撤回了", color: .gray)
@@ -488,6 +519,7 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
         var textW: CGFloat = 0
         var resourceW: CGFloat = 0
         var resourceH: CGFloat = 0
+        var transcriptH: CGFloat = 0
         var totalH: CGFloat = 0
     }
 
@@ -522,7 +554,7 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
             let rect = showText.boundingRect(
                 with: CGSize(width: contentMaxW, height: 4000),
                 options: [.usesLineFragmentOrigin],
-                attributes: [.font: UIFont.systemFont(ofSize: 16)], context: nil)
+                attributes: [.font: UIFont.systemFont(ofSize: WBAppearance.fontSize)], context: nil)
             m.textW = ceil(rect.width)
             m.textH = ceil(rect.height) + 4
         }
@@ -544,7 +576,16 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
             }
         }
 
-        let contentW = max(m.textW, m.resourceW, m.quoteH > 0 ? min(200, contentMaxW) : 0)
+        if !message.transcript.isEmpty {
+            let tr = ("转文字：" + message.transcript).boundingRect(
+                with: CGSize(width: contentMaxW, height: 2000),
+                options: [.usesLineFragmentOrigin],
+                attributes: [.font: UIFont.systemFont(ofSize: max(13, WBAppearance.fontSize - 2))],
+                context: nil)
+            m.transcriptH = ceil(tr.height) + 6
+        }
+        let contentW = max(m.textW, m.resourceW, m.quoteH > 0 ? min(200, contentMaxW) : 0,
+                           m.transcriptH > 0 ? min(contentMaxW, 240) : 0)
         m.bubbleW = min(bubbleMaxW, contentW + 20)
 
         var h: CGFloat = 10 // 上边距
@@ -552,9 +593,10 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
         if m.textH > 0 { h += m.textH }
         if m.textH > 0 && m.resourceH > 0 { h += 6 }
         if m.resourceH > 0 { h += m.resourceH }
+        if m.transcriptH > 0 { h += m.transcriptH }
         h += 10 // 下边距
         m.bubbleH = h
-        m.totalH = 6 + m.headerH + 2 + m.bubbleH + 8
+        m.totalH = 6 + m.headerH + 2 + m.bubbleH + 8 + (message.isMine && !message.recalled ? 14 : 0)
         return m
     }
 
@@ -618,6 +660,15 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
                                               height: m.resourceH - 20)
             downloadButton.frame = CGRect(x: m.resourceW - 36, y: m.resourceH - 36,
                                           width: 30, height: 30)
+            y += m.resourceH
+        }
+        if m.transcriptH > 0 {
+            transcriptLabel.frame = CGRect(x: 10, y: y + 4, width: m.bubbleW - 20,
+                                           height: m.transcriptH - 4)
+        }
+        if message.isMine && !message.recalled {
+            readLabel.frame = CGRect(x: bubbleX, y: bubbleY + m.bubbleH + 1,
+                                     width: m.bubbleW, height: 13)
         }
     }
 }
@@ -756,6 +807,7 @@ final class EmployeeCell: UITableViewCell {
             parts.append("额外 " + EmployeeCell.shortExtra(extra))
         }
         parts.append(employee.videoUsedUp ? "视频❌已用完" : "视频✅未用完")
+        parts.append(employee.lastActiveText)
         extraLabel.text = parts.joined(separator: " · ")
         extraLabel.textColor = employee.videoUsedUp ? WBColor.danger : UIColor.darkGray
     }
