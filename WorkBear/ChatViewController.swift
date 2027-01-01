@@ -1577,6 +1577,15 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         sheet.addAction(UIAlertAction(title: "在线背景链接（图片/视频）", style: .default) { [weak self] _ in
             self?.onlineBackgroundTapped()
         })
+        sheet.addAction(UIAlertAction(
+            title: WBAppearance.bgMuted ? "背景视频声音：关（点开）" : "背景视频声音：开（点关）",
+            style: .default) { [weak self] _ in
+            WBAppearance.bgMuted = !WBAppearance.bgMuted
+            self?.wbToast(WBAppearance.bgMuted ? "背景视频静音了" : "背景视频有声音了")
+        })
+        sheet.addAction(UIAlertAction(title: "背景片段起止循环", style: .default) { [weak self] _ in
+            self?.clipTapped()
+        })
         sheet.addAction(UIAlertAction(title: "背景变暗程度", style: .default) { [weak self] _ in
             self?.dimTapped()
         })
@@ -1627,6 +1636,41 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                 self?.wbToast(msg)
                 _ = ok
             }
+        })
+        present(alert, animated: true, completion: nil)
+    }
+
+    private func clipTapped() {
+        let alert = UIAlertController(
+            title: "背景片段起止循环",
+            message: "只循环视频里这一段。开始和结束都填秒数，比如开始 5、结束 15。结束填 0 就是整段循环。",
+            preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = "开始秒数"
+            field.keyboardType = .decimalPad
+            field.text = WBAppearance.bgClipStart > 0 ? "\(WBAppearance.bgClipStart)" : ""
+        }
+        alert.addTextField { field in
+            field.placeholder = "结束秒数（0=整段）"
+            field.keyboardType = .decimalPad
+            field.text = WBAppearance.bgClipEnd > 0 ? "\(WBAppearance.bgClipEnd)" : ""
+        }
+        alert.addAction(UIAlertAction(title: "整段循环", style: .default) { [weak self] _ in
+            WBAppearance.bgClipStart = 0
+            WBAppearance.bgClipEnd = 0
+            self?.wbToast("背景整段循环")
+        })
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        alert.addAction(UIAlertAction(title: "就循环这一段", style: .default) { [weak self, weak alert] _ in
+            let start = Double(alert?.textFields?[0].text ?? "") ?? 0
+            let end = Double(alert?.textFields?[1].text ?? "") ?? 0
+            if end > 0 && end <= start {
+                self?.wbAlert("起止不对", "结束秒数要比开始秒数大")
+                return
+            }
+            WBAppearance.bgClipStart = max(0, start)
+            WBAppearance.bgClipEnd = max(0, end)
+            self?.wbToast(end > 0 ? "背景只循环 \(start) 到 \(end) 秒" : "背景整段循环")
         })
         present(alert, animated: true, completion: nil)
     }
