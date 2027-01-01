@@ -79,6 +79,23 @@ final class MainViewController: UIViewController {
         sidebar.onSelectDownloads = { [weak self] in
             self?.pushFromSidebar(DownloadsViewController())
         }
+        sidebar.onSelectFavorites = { [weak self] in
+            guard let self = self else { return }
+            let vc = FavoritesViewController()
+            vc.onSelectFavorite = { [weak self] item in
+                guard let self = self else { return }
+                if item.channel == "group" {
+                    self.navigationController?.popToViewController(self, animated: true)
+                    self.groupChat.focusOnMessage(id: item.messageId, query: nil)
+                } else {
+                    let dm = ChatViewController(
+                        channel: item.channel, title: item.channelTitle, isDM: true)
+                    dm.focusMessageId = item.messageId
+                    self.navigationController?.pushViewController(dm, animated: true)
+                }
+            }
+            self.pushFromSidebar(vc)
+        }
         sidebar.onSelectBoard = { [weak self] in
             self?.pushFromSidebar(BoardViewController())
         }

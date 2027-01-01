@@ -8,6 +8,7 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
     var onSelectGroup: (() -> Void)?
     var onSelectEmployee: ((Employee) -> Void)?
     var onSelectDownloads: (() -> Void)?
+    var onSelectFavorites: (() -> Void)?
     var onSelectBoard: (() -> Void)?
     var onSelectRules: (() -> Void)?
     var onSelectSettings: (() -> Void)?
@@ -101,7 +102,7 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
         refresh.addTarget(self, action: #selector(pulledToRefresh(_:)), for: .valueChanged)
         tableView.refreshControl = refresh
 
-        // ---- 底部固定一排：下载 / 看板 / 规则 / 设置 ----
+        // ---- 底部固定一排：下载 / 收藏 / 看板 / 规则 / 设置 ----
         let bottomBar = UIView()
         bottomBar.backgroundColor = .white
         bottomBar.layer.shadowColor = UIColor.black.cgColor
@@ -113,6 +114,7 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
 
         let bottomItems: [(title: String, icon: String, action: Selector)] = [
             ("下载", "arrow.down.circle.fill", #selector(downloadsTapped)),
+            ("收藏", "star.fill", #selector(favoritesTapped)),
             ("看板", "square.grid.2x2.fill", #selector(boardTapped)),
             ("规则", "book.fill", #selector(rulesTapped)),
             ("设置", "gearshape.fill", #selector(settingsTapped))
@@ -233,6 +235,7 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
 
     @objc private func groupTapped() { onSelectGroup?() }
     @objc private func downloadsTapped() { onSelectDownloads?() }
+    @objc private func favoritesTapped() { onSelectFavorites?() }
     @objc private func boardTapped() { onSelectBoard?() }
     @objc private func rulesTapped() { onSelectRules?() }
     @objc private func settingsTapped() { onSelectSettings?() }

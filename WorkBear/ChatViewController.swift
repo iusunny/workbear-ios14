@@ -48,7 +48,6 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private let textView = UITextView()
     private let placeholderLabel = UILabel()
     private let sendButton = UIButton(type: .system)
-    private let toTopButton = UIButton(type: .system)
     private let toBottomButton = UIButton(type: .system)
 
     private var audioRecorder: AVAudioRecorder?
@@ -172,50 +171,48 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         }
     }
 
-    /// 右边悬浮「到顶 / 到底」按钮：聊天记录长时一键跳，不用一直滑
+    /// 右边悬浮「一键到底」按钮（不要到顶按钮，只留这一个）
     private func buildJumpButtons() {
-        for (button, symbol, action) in [
-            (toTopButton, "chevron.up", #selector(jumpToTop)),
-            (toBottomButton, "chevron.down", #selector(jumpToBottom))
-        ] {
-            button.setImage(UIImage(systemName: symbol), for: .normal)
-            button.tintColor = .white
-            button.backgroundColor = UIColor.black.withAlphaComponent(0.45)
-            button.layer.cornerRadius = 20
-            button.translatesAutoresizingMaskIntoConstraints = false
-            button.addTarget(self, action: action, for: .touchUpInside)
-            button.isHidden = true
-            view.addSubview(button)
-        }
+        toBottomButton.setImage(UIImage(systemName: "chevron.down"), for: .normal)
+        toBottomButton.tintColor = .white
+        toBottomButton.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+        toBottomButton.layer.cornerRadius = 20
+        toBottomButton.translatesAutoresizingMaskIntoConstraints = false
+        toBottomButton.addTarget(self, action: #selector(jumpToBottom), for: .touchUpInside)
+        toBottomButton.isHidden = true
+        view.addSubview(toBottomButton)
         NSLayoutConstraint.activate([
             toBottomButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
             toBottomButton.bottomAnchor.constraint(equalTo: inputContainer.topAnchor, constant: -14),
             toBottomButton.widthAnchor.constraint(equalToConstant: 40),
-            toBottomButton.heightAnchor.constraint(equalToConstant: 40),
-            toTopButton.trailingAnchor.constraint(equalTo: toBottomButton.trailingAnchor),
-            toTopButton.bottomAnchor.constraint(equalTo: toBottomButton.topAnchor, constant: -10),
-            toTopButton.widthAnchor.constraint(equalToConstant: 40),
-            toTopButton.heightAnchor.constraint(equalToConstant: 40)
+            toBottomButton.heightAnchor.constraint(equalToConstant: 40)
         ])
     }
 
-    @objc private func jumpToTop() {
-        guard !messages.isEmpty else { return }
-        tableView.scrollToRow(at: IndexPath(row: 0, section: 0),
-                              at: .top, animated: true)
-    }
-
+    /// 一键到底：点一下就到真底，不用不停按。
+    /// 以前按估算总高钉一次，图片卡/长文字真实高度跟估算差一截，
+    /// 停在半路还要再按。现在先跳到最后一条，再反复钉底几次，
+    /// 等真实高度算稳了停在最底。
     @objc private func jumpToBottom() {
-        scrollToBottom(animated: true)
+        guard !messages.isEmpty else { return }
+        tableView.layoutIfNeeded()
+        tableView.scrollToRow(at: IndexPath(row: messages.count - 1, section: 0),
+                              at: .bottom, animated: false)
+        scrollToBottom(animated: false)
+        for delay in [0.05, 0.15, 0.3] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self, !self.messages.isEmpty else { return }
+                self.tableView.layoutIfNeeded()
+                self.scrollToBottom(animated: false)
+            }
+        }
     }
 
-    /// 滑的时候决定两个按钮露不露：贴顶藏到顶，贴底藏到底，中间都露
+    /// 滑的时候决定到底按钮露不露：贴底就藏，离开底就露
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard scrollView === tableView else { return }
-        let nearTop = scrollView.contentOffset.y <= 80
         let nearBottom = isNearBottom()
         let hasMany = messages.count > 8
-        toTopButton.isHidden = !hasMany || nearTop
         toBottomButton.isHidden = !hasMany || nearBottom
         // 滑到顶自动往前翻一页旧历史：以前只拉最新100条，旧员工和老板
         // 之前说的话全被挤没了，看起来只有胖子在说话。
@@ -913,9 +910,19 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         let point = gesture.location(in: tableView)
         guard let indexPath = tableView.indexPathForRow(at: point) else { return }
         let msg = messages[indexPath.row]
-        if msg.kind == "system" || msg.recalled { return }
 
         let sheet = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
+        // 任何消息都能收藏（文字/图片/视频/文件/语音都行），边栏底部「收藏」里看
+        let favorited = FavoriteStore.isFavorite(messageId: msg.id, channel: channel)
+        sheet.addAction(UIAlertAction(
+            title: favorited ? "取消收藏" : "收藏", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            let now = FavoriteStore.toggle(
+                message: msg, channel: self.channel,
+                channelTitle: self.isDM ? (self.title ?? "单独窗口") : "群聊")
+            self.wbToast(now ? "收藏好了，边栏底部「收藏」里看" : "取消收藏了")
+        })
+        if msg.kind != "system" && !msg.recalled {
         sheet.addAction(UIAlertAction(title: "引用回复", style: .default) { [weak self] _ in
             guard let self = self else { return }
             self.quoteMessage = msg
@@ -927,12 +934,13 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             self.view.layoutIfNeeded()
             self.textView.becomeFirstResponder()
         })
+        }
         if !msg.displayText.isEmpty {
             sheet.addAction(UIAlertAction(title: "复制文字", style: .default) { _ in
                 UIPasteboard.general.string = msg.displayText
             })
         }
-        if msg.isMine {
+        if msg.isMine && !msg.recalled {
             sheet.addAction(UIAlertAction(title: "撤回", style: .destructive) { [weak self] _ in
                 APIClient.shared.recallMessage(id: msg.id) { result in
                     DispatchQueue.main.async {
