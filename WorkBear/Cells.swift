@@ -16,11 +16,6 @@ final class MessageTextView: UITextView {
         setupMenuLongPress()
     }
 
-    override init(frame: CGRect) {
-        super.init(frame: frame, textContainer: nil)
-        setupMenuLongPress()
-    }
-
     private func setupMenuLongPress() {
         menuLongPress.addTarget(self, action: #selector(menuLongPressed(_:)))
         // 比系统长按选字早一点触发，先把菜单弹出来
@@ -76,7 +71,7 @@ final class MessageCell: UITableViewCell, UITextViewDelegate {
     private let timeLabel = UILabel()
     private let bubbleView = UIView()
     private let quoteLabel = UILabel()
-    private let textLabel2 = MessageTextView()
+    private let textLabel2 = MessageTextView(frame: .zero, textContainer: nil)
     private let resourceContainer = UIView()
     private let mediaImageView = UIImageView()
     private let playIconView = UIImageView()
