@@ -129,6 +129,14 @@ struct WBResource: Decodable {
     var coverUrl: String? = nil
     var libDateTs: Double = 0
     var displayTitle: String { title.isEmpty ? name : title }
+    /// 标题是不是真片名（不是空、不是文件名冒充的）
+    var hasRealTitle: Bool {
+        let t = title.trimmingCharacters(in: .whitespaces)
+        if t.isEmpty || t == name { return false }
+        let ext = (t as NSString).pathExtension.lowercased()
+        if ["mp4", "mov", "m4v", "webm", "mkv", "avi"].contains(ext) { return false }
+        return true
+    }
     var posterUrl: String? {
         if let c = coverUrl, !c.isEmpty { return c }
         return thumbUrl
@@ -322,6 +330,40 @@ struct Message: Decodable {
         }
         if out == res.name { return "" }
         return out
+    }
+
+    /// 发片时消息里带的片名：优先《…》里的，次选正文第一行真话。
+    /// 长按加进资源库时带上它，别再拿文件名当标题（老板 2027-01-02）。
+    var libraryTitleCandidate: String? {
+        let body = displayText
+        if let open = body.range(of: "《"),
+           let close = body.range(of: "》", range: open.upperBound..<body.endIndex) {
+            let t = String(body[open.upperBound..<close.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.count >= 2 { return String(t.prefix(120)) }
+        }
+        for raw in body.components(separatedBy: "\n") {
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            // 去掉行首【视频】这类标记和常见前缀
+            if line.hasPrefix("【"), let end = line.firstIndex(of: "】") {
+                line = String(line[line.index(after: end)...])
+                    .trimmingCharacters(in: .whitespaces)
+            }
+            for prefix in ["片名：", "片名:", "标题：", "标题:"] {
+                if line.hasPrefix(prefix) {
+                    line = String(line.dropFirst(prefix.count))
+                        .trimmingCharacters(in: .whitespaces)
+                }
+            }
+            if line.count < 2 { continue }
+            if line.hasPrefix("http://") || line.hasPrefix("https://") { continue }
+            if let res = resource, line == res.name || line == res.url { continue }
+            // 纯文件名行（带视频扩展名）不当片名
+            let ext = (line as NSString).pathExtension.lowercased()
+            if ["mp4", "mov", "m4v", "webm", "mkv", "avi"].contains(ext) { continue }
+            return String(line.prefix(120))
+        }
+        return nil
     }
 }
 

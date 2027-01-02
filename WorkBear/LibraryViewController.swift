@@ -966,6 +966,8 @@ final class LibraryEditViewController: UIViewController,
 }
 
 // MARK: - 从影片选一帧当封面：拖进度条找画面，点「用这一帧」
+// 加载必须有状态：转圈+文字，失败/超时给重试，取消永远能点。
+// 以前没状态没超时，链接拉不动就黑屏 0:00，界面像死了（老板 2027-01-02）。
 
 final class LibraryFramePickerViewController: UIViewController {
     var onPick: ((UIImage) -> Void)?
@@ -973,10 +975,21 @@ final class LibraryFramePickerViewController: UIViewController {
     private let videoURLString: String
     private var durationSec: Double
     private var player: AVPlayer?
+    private var playerItem: AVPlayerItem?
     private var playerLayer: AVPlayerLayer?
     private var videoOutput: AVPlayerItemVideoOutput?
     private var timeObserver: Any?
+    private var statusObservation: NSKeyValueObservation?
+    private var keepUpObservation: NSKeyValueObservation?
+    private var preferredTransform: CGAffineTransform = .identity
+    private var loadGeneration = 0
+    private var isReady = false
+    private var loadFailed = false
+
     private let videoBox = UIView()
+    private let spinner = UIActivityIndicatorView(style: .large)
+    private let statusLabel = UILabel()
+    private let retryButton = UIButton(type: .system)
     private let slider = UISlider()
     private let timeLabel = UILabel()
     private let playButton = UIButton(type: .system)
@@ -1004,6 +1017,25 @@ final class LibraryFramePickerViewController: UIViewController {
         videoBox.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(videoBox)
 
+        spinner.color = .white
+        spinner.hidesWhenStopped = true
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        videoBox.addSubview(spinner)
+
+        statusLabel.font = UIFont.systemFont(ofSize: 15)
+        statusLabel.textColor = .white
+        statusLabel.numberOfLines = 0
+        statusLabel.textAlignment = .center
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        videoBox.addSubview(statusLabel)
+
+        retryButton.setTitle("重新加载", for: .normal)
+        retryButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: 16)
+        retryButton.isHidden = true
+        retryButton.addTarget(self, action: #selector(retryTapped), for: .touchUpInside)
+        retryButton.translatesAutoresizingMaskIntoConstraints = false
+        videoBox.addSubview(retryButton)
+
         let hint = UILabel()
         hint.text = "拖下面进度条找画面，也可以播放着找，找到点右上角「用这一帧」"
         hint.font = UIFont.systemFont(ofSize: 13)
@@ -1015,13 +1047,14 @@ final class LibraryFramePickerViewController: UIViewController {
 
         slider.minimumValue = 0
         slider.maximumValue = Float(max(durationSec, 1))
+        slider.isEnabled = false
         slider.addTarget(self, action: #selector(sliderChanged), for: .valueChanged)
         slider.addTarget(self, action: #selector(sliderEnded),
                          for: [.touchUpInside, .touchUpOutside, .touchCancel])
         slider.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(slider)
 
-        timeLabel.text = "0:00"
+        timeLabel.text = "加载中…"
         timeLabel.font = UIFont.monospacedDigitSystemFont(ofSize: 15, weight: .medium)
         timeLabel.textColor = .white
         timeLabel.textAlignment = .center
@@ -1048,6 +1081,15 @@ final class LibraryFramePickerViewController: UIViewController {
             videoBox.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             videoBox.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             videoBox.heightAnchor.constraint(equalTo: videoBox.widthAnchor, multiplier: 0.75),
+
+            spinner.centerXAnchor.constraint(equalTo: videoBox.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: videoBox.centerYAnchor, constant: -34),
+            statusLabel.topAnchor.constraint(equalTo: spinner.bottomAnchor, constant: 12),
+            statusLabel.leadingAnchor.constraint(equalTo: videoBox.leadingAnchor, constant: 24),
+            statusLabel.trailingAnchor.constraint(equalTo: videoBox.trailingAnchor, constant: -24),
+            retryButton.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 10),
+            retryButton.centerXAnchor.constraint(equalTo: videoBox.centerXAnchor),
+            retryButton.heightAnchor.constraint(equalToConstant: 44),
 
             hint.topAnchor.constraint(equalTo: videoBox.bottomAnchor, constant: 12),
             hint.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
@@ -1079,12 +1121,52 @@ final class LibraryFramePickerViewController: UIViewController {
         player?.pause()
     }
 
-    deinit {
-        if let obs = timeObserver { player?.removeTimeObserver(obs) }
+    deinit { teardownPlayer() }
+
+    private func setLoading(_ text: String) {
+        statusLabel.text = text
+        statusLabel.isHidden = false
+        retryButton.isHidden = true
+        spinner.startAnimating()
     }
 
+    private func setFailed(_ text: String) {
+        loadFailed = true
+        isReady = false
+        spinner.stopAnimating()
+        statusLabel.text = text
+        statusLabel.isHidden = false
+        retryButton.isHidden = false
+        timeLabel.text = "没加载出来"
+        playButton.setTitle("重新加载", for: .normal)
+    }
+
+    private func teardownPlayer() {
+        loadGeneration += 1
+        statusObservation?.invalidate(); statusObservation = nil
+        keepUpObservation?.invalidate(); keepUpObservation = nil
+        if let obs = timeObserver { player?.removeTimeObserver(obs); timeObserver = nil }
+        NotificationCenter.default.removeObserver(self)
+        player?.pause()
+        playerLayer?.removeFromSuperlayer(); playerLayer = nil
+        player = nil; playerItem = nil; videoOutput = nil
+    }
+
+    @objc private func retryTapped() { setupPlayer() }
+
     private func setupPlayer() {
-        guard let url = URL(string: videoURLString) else { return }
+        teardownPlayer()
+        isReady = false
+        loadFailed = false
+        slider.isEnabled = false
+        playButton.setTitle("播放", for: .normal)
+        timeLabel.text = "加载中…"
+        setLoading("正在加载影片…\n隧道慢的话要等几秒")
+        guard let url = URL(string: videoURLString) else {
+            setFailed("视频链接不对，选不了帧")
+            return
+        }
+        let generation = loadGeneration
         var headers: [String: String] = [:]
         if ImageLoader.isServeo(url) {
             headers["serveo-skip-browser-warning"] = "true"
@@ -1098,6 +1180,7 @@ final class LibraryFramePickerViewController: UIViewController {
             : ["AVURLAssetHTTPHeaderFieldsKey": headers]
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 5
         // 挂画面输出口：点「用这一帧」直接截正在播放/停住的画面，
         // 不再重新去隧道拉一遍影片找帧（隧道慢，重新拉容易超时失败）。
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
@@ -1105,28 +1188,57 @@ final class LibraryFramePickerViewController: UIViewController {
         ])
         item.add(output)
         videoOutput = output
+        playerItem = item
         let player = AVPlayer(playerItem: item)
+        player.isMuted = true   // 选帧不用出声，免得突然响
+        player.automaticallyWaitsToMinimizeStalling = false
         self.player = player
         let layer = AVPlayerLayer(player: player)
         layer.videoGravity = .resizeAspect
-        videoBox.layer.addSublayer(layer)
+        videoBox.layer.insertSublayer(layer, at: 0)
         playerLayer = layer
-        // 时长没登记时从影片本身读，读到再把进度条拉满
-        asset.loadValuesAsynchronously(forKeys: ["duration"]) { [weak self] in
+        layer.frame = videoBox.bounds
+
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             DispatchQueue.main.async {
-                guard let self = self else { return }
-                let d = CMTimeGetSeconds(asset.duration)
+                guard let self = self, generation == self.loadGeneration else { return }
+                switch item.status {
+                case .readyToPlay:
+                    self.playerBecameReady(asset: asset)
+                case .failed:
+                    self.setFailed("影片加载失败，链接可能失效了\n点重新加载，或先回群里刷新换链再来选帧")
+                default:
+                    break
+                }
+            }
+        }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(playbackStalled),
+            name: .AVPlayerItemPlaybackStalled, object: item)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(playbackFailed),
+            name: .AVPlayerItemFailedToPlayToEndTime, object: item)
+
+        // 时长/方向异步读，别在主线程同步读轨道（会卡界面）
+        asset.loadValuesAsynchronously(forKeys: ["duration", "tracks"]) { [weak self] in
+            let d = CMTimeGetSeconds(asset.duration)
+            let transform = asset.tracks(withMediaType: .video).first?.preferredTransform
+            DispatchQueue.main.async {
+                guard let self = self, generation == self.loadGeneration else { return }
+                if let transform = transform { self.preferredTransform = transform }
                 if d.isFinite && d > 0 {
                     self.durationSec = d
                     self.slider.maximumValue = Float(d)
-                    self.updateTimeLabel(seconds: Double(self.slider.value))
+                    if self.isReady {
+                        self.updateTimeLabel(seconds: Double(self.slider.value))
+                    }
                 }
             }
         }
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main) { [weak self] time in
-            guard let self = self, !self.scrubbing else { return }
+            guard let self = self, self.isReady, !self.scrubbing else { return }
             let sec = CMTimeGetSeconds(time)
             if sec.isFinite {
                 self.slider.value = Float(sec)
@@ -1135,6 +1247,51 @@ final class LibraryFramePickerViewController: UIViewController {
             self.playButton.setTitle(
                 self.player?.rate == 0 ? "播放" : "暂停", for: .normal)
         }
+        // 超时兜底：25 秒还没准备好就明说，别黑屏装死。取消一直能点。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25) { [weak self] in
+            guard let self = self, generation == self.loadGeneration,
+                  !self.isReady, !self.loadFailed else { return }
+            self.setFailed("加载太慢，25 秒还没出来\n链接可能失效了，点重新加载，或先回群里刷新换链")
+        }
+    }
+
+    private func playerBecameReady(asset: AVURLAsset) {
+        guard !isReady else { return }
+        isReady = true
+        loadFailed = false
+        spinner.stopAnimating()
+        statusLabel.isHidden = true
+        retryButton.isHidden = true
+        slider.isEnabled = true
+        let d = CMTimeGetSeconds(asset.duration)
+        if d.isFinite && d > 0 {
+            durationSec = d
+            slider.maximumValue = Float(d)
+        }
+        // 直接播起来找画面（静音），不用老板再点播放等缓冲
+        player?.play()
+        playButton.setTitle("暂停", for: .normal)
+        updateTimeLabel(seconds: Double(slider.value))
+    }
+
+    @objc private func playbackStalled() {
+        guard isReady else { return }
+        statusLabel.text = "缓冲中…"
+        statusLabel.isHidden = false
+        spinner.startAnimating()
+        // 缓冲恢复了就把提示收掉，别一直挂着
+        let generation = loadGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self = self, generation == self.loadGeneration else { return }
+            if (self.player?.rate ?? 0) > 0 {
+                self.spinner.stopAnimating()
+                self.statusLabel.isHidden = true
+            }
+        }
+    }
+
+    @objc private func playbackFailed() {
+        setFailed("播放到一半断了，链接可能失效\n点重新加载，或先回群里刷新换链再来选帧")
     }
 
     private func updateTimeLabel(seconds: Double) {
@@ -1149,18 +1306,21 @@ final class LibraryFramePickerViewController: UIViewController {
     }
 
     private func seek(to seconds: Double) {
+        guard isReady, let player = player else { return }
+        player.currentItem?.cancelPendingSeeks()
         let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
-        // 隧道拉流精确跳帧慢，给 2 秒容容差，画面附近就行
+        // 隧道拉流精确跳帧慢，给 2 秒容差，画面附近就行
         let tol = CMTime(seconds: 2, preferredTimescale: 600)
-        player?.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)
+        player.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)
     }
 
     @objc private func sliderChanged() {
+        // 拖动时只更新时间文字，不连续 seek 冲隧道
+        // （以前每动一下就 seek，隧道被打爆、画面永远出不来）
         scrubbing = true
         player?.pause()
         playButton.setTitle("播放", for: .normal)
         updateTimeLabel(seconds: Double(slider.value))
-        seek(to: Double(slider.value))
     }
 
     @objc private func sliderEnded() {
@@ -1169,7 +1329,14 @@ final class LibraryFramePickerViewController: UIViewController {
     }
 
     @objc private func playTapped() {
-        guard let player = player else { return }
+        if loadFailed || player == nil {
+            setupPlayer()
+            return
+        }
+        guard isReady, let player = player else {
+            wbToast("还在加载，等画面出来")
+            return
+        }
         if player.rate == 0 {
             player.play()
             playButton.setTitle("暂停", for: .normal)
@@ -1183,6 +1350,7 @@ final class LibraryFramePickerViewController: UIViewController {
     @objc private func fwdTapped() { jump(step: 10) }
 
     private func jump(step: Double) {
+        guard isReady else { return }
         let cur = player.map { CMTimeGetSeconds($0.currentTime()) } ?? 0
         let target = min(max(0, (cur.isFinite ? cur : 0) + step),
                          durationSec > 0 ? durationSec : .greatestFiniteMagnitude)
@@ -1192,82 +1360,97 @@ final class LibraryFramePickerViewController: UIViewController {
     }
 
     @objc private func cancelTapped() {
-        player?.pause()
+        teardownPlayer()
         dismiss(animated: true, completion: nil)
     }
 
     /// 直接截播放器当前画面（正在播放或拖动停住的那一帧），不重新拉流。
-    private func captureCurrentFrame() -> UIImage? {
-        guard let player = player, let output = videoOutput else { return nil }
+    /// 拿像素在主线程（快），转图放后台，别卡界面。
+    private func captureCurrentFrame(completion: @escaping (UIImage?) -> Void) {
+        guard let player = player, let output = videoOutput else {
+            completion(nil); return
+        }
         let now = player.currentTime()
         guard now.isValid, now.isNumeric,
               let buffer = output.copyPixelBuffer(forItemTime: now, itemTimeForDisplay: nil)
-        else { return nil }
-        var image = CIImage(cvPixelBuffer: buffer)
-        // 原始帧不带方向，按影片轨道的 preferredTransform 转正（竖屏影片等）
-        if let track = player.currentItem?.asset.tracks(withMediaType: .video).first {
-            image = image.transformed(by: track.preferredTransform)
+        else { completion(nil); return }
+        let transform = preferredTransform
+        DispatchQueue.global(qos: .userInitiated).async {
+            var image = CIImage(cvPixelBuffer: buffer)
+            image = image.transformed(by: transform)
             image = image.transformed(by: CGAffineTransform(
                 translationX: -image.extent.origin.x, y: -image.extent.origin.y))
+            let maxDim = max(image.extent.width, image.extent.height)
+            if maxDim > 720 {
+                let scale = 720 / maxDim
+                image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            }
+            let context = CIContext(options: nil)
+            let cg = context.createCGImage(image, from: image.extent)
+            DispatchQueue.main.async { completion(cg.map { UIImage(cgImage: $0) }) }
         }
-        // 封面不用太大，长边压到 720 以内，和以前截帧一致
-        let maxDim = max(image.extent.width, image.extent.height)
-        if maxDim > 720 {
-            let scale = 720 / maxDim
-            image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        }
-        let context = CIContext(options: nil)
-        guard let cg = context.createCGImage(image, from: image.extent) else { return nil }
-        return UIImage(cgImage: cg)
     }
 
     @objc private func useFrameTapped() {
         if capturing { return }
+        if loadFailed || !isReady {
+            wbAlert("还没加载出来", "等画面出来再点「用这一帧」，加载失败就点重新加载")
+            return
+        }
         guard let url = URL(string: videoURLString) else { return }
         capturing = true
         player?.pause()
         playButton.setTitle("播放", for: .normal)
         // 先截眼前正在播放/停住的画面，秒截，不重新去隧道拉影片
-        if let image = captureCurrentFrame() {
-            capturing = false
-            dismiss(animated: true) { self.onPick?(image) }
-            return
-        }
-        // 当前帧实在拿不到才兜底：用已加载的 asset 重新找帧，容差放宽
-        let sec = Double(slider.value)
-        let loadedAsset = player?.currentItem?.asset
-        wbToast("正在截这一帧…")
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var headers: [String: String] = [:]
-            if ImageLoader.isServeo(url) {
-                headers["serveo-skip-browser-warning"] = "true"
-            }
-            if let base = URL(string: APIClient.shared.baseURLString),
-               url.host == base.host,
-               let t = APIClient.shared.token, !t.isEmpty {
-                headers["X-Token"] = t
-            }
-            let options: [String: Any]? = headers.isEmpty ? nil
-                : ["AVURLAssetHTTPHeaderFieldsKey": headers]
-            let asset = loadedAsset ?? AVURLAsset(url: url, options: options)
-            let gen = AVAssetImageGenerator(asset: asset)
-            gen.appliesPreferredTrackTransform = true
-            gen.maximumSize = CGSize(width: 720, height: 720)
-            gen.requestedTimeToleranceBefore = CMTime(seconds: 5, preferredTimescale: 600)
-            gen.requestedTimeToleranceAfter = CMTime(seconds: 5, preferredTimescale: 600)
-            var image: UIImage? = nil
-            if let cg = try? gen.copyCGImage(
-                at: CMTime(seconds: sec, preferredTimescale: 600), actualTime: nil) {
-                image = UIImage(cgImage: cg)
-            }
-            DispatchQueue.main.async {
-                guard let self = self else { return }
+        captureCurrentFrame { [weak self] image in
+            guard let self = self else { return }
+            if let image = image {
                 self.capturing = false
-                if let image = image {
-                    self.dismiss(animated: true) { self.onPick?(image) }
-                } else {
-                    self.wbAlert("这一帧没截到",
-                                 "先播放几秒、等画面出来再点「用这一帧」，或者换个时间点再试")
+                self.teardownPlayer()
+                self.dismiss(animated: true) { self.onPick?(image) }
+                return
+            }
+            // 当前帧实在拿不到才兜底：用已加载的 asset 重新找帧，
+            // 容差放宽，且 12 秒超时取消，别无限等把界面拖死。
+            let sec = Double(self.slider.value)
+            let loadedAsset = self.player?.currentItem?.asset
+            self.wbToast("正在截这一帧…")
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                var headers: [String: String] = [:]
+                if ImageLoader.isServeo(url) {
+                    headers["serveo-skip-browser-warning"] = "true"
+                }
+                if let base = URL(string: APIClient.shared.baseURLString),
+                   url.host == base.host,
+                   let t = APIClient.shared.token, !t.isEmpty {
+                    headers["X-Token"] = t
+                }
+                let options: [String: Any]? = headers.isEmpty ? nil
+                    : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+                let asset = loadedAsset ?? AVURLAsset(url: url, options: options)
+                let gen = AVAssetImageGenerator(asset: asset)
+                gen.appliesPreferredTrackTransform = true
+                gen.maximumSize = CGSize(width: 720, height: 720)
+                gen.requestedTimeToleranceBefore = CMTime(seconds: 5, preferredTimescale: 600)
+                gen.requestedTimeToleranceAfter = CMTime(seconds: 5, preferredTimescale: 600)
+                DispatchQueue.global().asyncAfter(deadline: .now() + 12) {
+                    gen.cancelAllCGImageGeneration()
+                }
+                var image: UIImage? = nil
+                if let cg = try? gen.copyCGImage(
+                    at: CMTime(seconds: sec, preferredTimescale: 600), actualTime: nil) {
+                    image = UIImage(cgImage: cg)
+                }
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.capturing = false
+                    if let image = image {
+                        self.teardownPlayer()
+                        self.dismiss(animated: true) { self.onPick?(image) }
+                    } else {
+                        self.wbAlert("这一帧没截到",
+                                     "先播放几秒、等画面出来再点「用这一帧」，或者换个时间点再试")
+                    }
                 }
             }
         }

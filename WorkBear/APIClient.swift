@@ -585,14 +585,33 @@ final class EmployeeStore {
         employees = []
     }
 
+    private var lastSignature = ""
+    private var refreshing = false
+
     func refresh() {
-        guard APIClient.shared.isLoggedIn else { return }
+        guard APIClient.shared.isLoggedIn, !refreshing else { return }
+        refreshing = true
         APIClient.shared.fetchEmployees { result in
             DispatchQueue.main.async {
+                self.refreshing = false
                 if case .success(let pair) = result {
                     self.employees = pair.0
                     self.ownerAvatarURL = pair.1
-                    NotificationCenter.default.post(name: .wbEmployeesUpdated, object: nil)
+                    // 没真变就不广播：以前 15 秒一次无条件广播，
+                    // 边栏/群聊/看板全跟着 reload，开边栏像死了。
+                    // 活跃时间按分钟算，秒级抖动不算变化。
+                    let sig = pair.0.map { e in
+                        [e.name, e.online ? "1" : "0", e.busy ? "1" : "0",
+                         String(Int(e.lastActive / 60)),
+                         e.quotaWeekPct.map { String($0) } ?? "-",
+                         e.extraTokens ?? "-", e.videoUsedUp ? "1" : "0",
+                         e.avatarURL ?? ""].joined(separator: ",")
+                    }.joined(separator: "|") + "#" + (pair.1 ?? "")
+                    if sig != self.lastSignature {
+                        self.lastSignature = sig
+                        NotificationCenter.default.post(
+                            name: .wbEmployeesUpdated, object: nil)
+                    }
                 }
             }
         }
@@ -623,6 +642,7 @@ final class EmployeeStore {
         } else if let i = employees.firstIndex(where: { $0.name == name }) {
             employees[i].avatarURL = url
         }
+        lastSignature = ""
         NotificationCenter.default.post(name: .wbEmployeesUpdated, object: nil)
     }
 }

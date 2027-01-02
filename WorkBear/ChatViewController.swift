@@ -609,12 +609,25 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         }
     }
 
+    private var lastAvatarSignature = ""
     @objc private func employeesUpdated() {
         updateTitleCount()
         if !mentionScroll.isHidden { rebuildMentionButtons() }
-        let wasAtBottom = didInitialLoad && isNearBottom()
-        tableView.reloadData()   // 头像可能刚到
-        if wasAtBottom { scrollToBottom(animated: false) }
+        // 以前每次员工刷新（15 秒一次、开边栏也刷）都把整个聊天表
+        // reloadData，300 条消息带视频卡一起重排，主线程卡住，
+        // 边栏打开就像死了（老板 2027-01-02）。只有头像真变了才
+        // 刷看得见的那几行，忙闲/额度变化跟聊天表无关。
+        let sig = EmployeeStore.shared.employees
+            .map { $0.name + "=" + ($0.avatarURL ?? "") }
+            .joined(separator: "|")
+            + "#" + (EmployeeStore.shared.ownerAvatarURL ?? "")
+        guard sig != lastAvatarSignature else { return }
+        let first = lastAvatarSignature.isEmpty
+        lastAvatarSignature = sig
+        if first { return }   // 首次拿到头像，聊天表本来就会按新数据画
+        if let visible = tableView.indexPathsForVisibleRows, !visible.isEmpty {
+            tableView.reloadRows(at: visible, with: .none)
+        }
     }
 
     @objc private func downloadNotice(_ note: Notification) {
@@ -1069,8 +1082,13 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                 title: res.inLibrary ? "已在资源库" : "加进资源库",
                 style: .default) { [weak self] _ in
                 guard !res.inLibrary else { return }
+                // 片名带进去：登记时已有真片名用它，没有就用发片消息里
+                // 写的片名，实在没有才不传标题（服务器再从消息正文补），
+                // 绝不拿文件名当标题写死（老板 2027-01-02）。
+                let libTitle = res.hasRealTitle ? res.title
+                    : msg.libraryTitleCandidate
                 APIClient.shared.updateLibrary(id: res.id, inLibrary: true,
-                                               title: res.displayTitle) { result in
+                                               title: libTitle) { result in
                     DispatchQueue.main.async {
                         switch result {
                         case .success:

@@ -304,10 +304,29 @@ final class SidebarViewController: UIViewController, UITableViewDataSource, UITa
     @objc private func rulesTapped() { onSelectRules?() }
     @objc private func settingsTapped() { onSelectSettings?() }
 
+    private var employeesDirty = true
+
+    /// 边栏要打开了（Main 调）：有新数据才刷一次表。
+    func sidebarWillOpen() {
+        if employeesDirty {
+            employeesDirty = false
+            tableView.reloadData()
+        }
+        updateGroupSub()
+    }
+
     @objc private func employeesUpdated() {
-        tableView.reloadData()
         tableView.refreshControl?.endRefreshing()
         updateGroupSub()
+        // 边栏关着的时候不刷表：以前关着也 reloadData 画员工卡、
+        // 拉头像，跟开边栏动画抢主线程，打开就像死了。
+        // 开着才当场刷，关着记一笔，打开时刷一次。
+        if view.window != nil && view.frame.minX > -view.frame.width / 2 {
+            employeesDirty = false
+            tableView.reloadData()
+        } else {
+            employeesDirty = true
+        }
     }
 
     @objc private func pulledToRefresh(_ sender: UIRefreshControl) {

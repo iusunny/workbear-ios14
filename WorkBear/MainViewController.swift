@@ -140,17 +140,30 @@ final class MainViewController: UIViewController {
     }
 
     func setSidebar(open: Bool) {
+        // 已经是这个状态就别重复跑动画/刷新，免得手势连触发把界面卡住
+        if open == sidebarOpen && (open || dimView.isHidden) {
+            if open { sidebar.sidebarWillOpen() }
+            return
+        }
         sidebarOpen = open
         if open {
-            EmployeeStore.shared.refresh()
+            sidebar.sidebarWillOpen()
             dimView.isHidden = false
+            view.bringSubviewToFront(dimView)
+            view.bringSubviewToFront(sidebar.view)
         }
         sidebarLeading.constant = open ? 0 : -sidebarWidth
-        UIView.animate(withDuration: 0.28, animations: {
+        UIView.animate(withDuration: 0.28, delay: 0,
+                       options: [.beginFromCurrentState, .allowUserInteraction],
+                       animations: {
             self.view.layoutIfNeeded()
             self.dimView.alpha = open ? 1 : 0
         }) { _ in
-            if !open { self.dimView.isHidden = true }
+            // 动画被打断/状态已变时别把遮罩状态写错：
+            // 关着才藏遮罩，开着保持；刷新员工等动画完再做，
+            // 不跟开边栏动画抢主线程（以前一开就刷，打开像死了）。
+            if !self.sidebarOpen { self.dimView.isHidden = true }
+            if self.sidebarOpen { EmployeeStore.shared.refresh() }
         }
     }
 
@@ -168,6 +181,13 @@ final class MainViewController: UIViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         updateTitleCount()
+        // 从别的页回来时把边栏/遮罩状态对齐：动画被 push 打断过
+        // 遮罩可能还盖着，群聊点什么都没反应，像死了。
+        if !sidebarOpen {
+            sidebarLeading.constant = -sidebarWidth
+            dimView.alpha = 0
+            dimView.isHidden = true
+        }
     }
 
     /// 右上角三点：转给群聊页，打开外观设置页
