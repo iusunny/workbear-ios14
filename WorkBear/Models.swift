@@ -361,6 +361,14 @@ struct Message: Decodable {
             // 纯文件名行（带视频扩展名）不当片名
             let ext = (line as NSString).pathExtension.lowercased()
             if ["mp4", "mov", "m4v", "webm", "mkv", "avi"].contains(ext) { continue }
+            // 长句里藏片名：「老板，日本熊片来了：Yokohama Daddy 7，240p…」
+            // 抠冒号后面、逗号前面那段，别把整句话当标题
+            if line.count > 40, let colon = line.firstIndex(where: { $0 == "：" || $0 == ":" }) {
+                let seg = line[line.index(after: colon)...]
+                    .components(separatedBy: CharacterSet(charactersIn: "，。；;"))
+                    .first?.trimmingCharacters(in: .whitespaces) ?? ""
+                if seg.count >= 2 && seg.count <= 60 { return seg }
+            }
             return String(line.prefix(120))
         }
         return nil
