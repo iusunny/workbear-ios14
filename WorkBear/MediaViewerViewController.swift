@@ -58,7 +58,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     private var resumeSeekTimeout: DispatchWorkItem? = nil
     // 播放加载超时：以前 status 一直 unknown 就转圈到天荒地老，
     // 没错误没重试没换链（老板 2027-01-02 资源库小熊片一直加载）。
-    // 25 秒没 ready 就按失败处理：去头重试一次/喊员工换链/给重试按钮。
+    // 15 秒没 ready 就按失败处理：去头重试一次/喊员工换链/给重试按钮。
     private var playbackLoadTimeout: DispatchWorkItem? = nil
     private var playbackGeneration = 0
 
@@ -115,7 +115,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
 
         NSLayoutConstraint.activate([
             closeButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            closeButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
+            closeButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
             closeButton.widthAnchor.constraint(equalToConstant: 36),
             closeButton.heightAnchor.constraint(equalToConstant: 36),
 
@@ -125,11 +125,11 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
             pageLabel.heightAnchor.constraint(equalToConstant: 24),
 
             nameLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            nameLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -176),
+            nameLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -202),
             nameLabel.trailingAnchor.constraint(equalTo: downloadButton.leadingAnchor, constant: -12),
 
             downloadButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            downloadButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -118),
+            downloadButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -142),
             downloadButton.widthAnchor.constraint(equalToConstant: 48),
             downloadButton.heightAnchor.constraint(equalToConstant: 48)
         ])
@@ -151,11 +151,11 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         view.addSubview(rateButton)
         NSLayoutConstraint.activate([
             saveButton.trailingAnchor.constraint(equalTo: downloadButton.leadingAnchor, constant: -12),
-            saveButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -118),
+            saveButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -142),
             saveButton.widthAnchor.constraint(equalToConstant: 48),
             saveButton.heightAnchor.constraint(equalToConstant: 48),
             rateButton.trailingAnchor.constraint(equalTo: saveButton.leadingAnchor, constant: -12),
-            rateButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -118),
+            rateButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -142),
             rateButton.widthAnchor.constraint(equalToConstant: 56),
             rateButton.heightAnchor.constraint(equalToConstant: 48)
         ])
@@ -346,9 +346,11 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         let res = resources[i]
         page.errorButton?.isHidden = true
         if res.mediaKind == "video" {
-            page.spinner?.startAnimating()
-            page.thumbView?.wbLoadVideoCover(thumbUrl: res.thumbUrl,
-                                             videoUrl: res.url) { [weak self] ok in
+            // 查看器里绝不抽帧：抽帧和播放抢同一条慢隧道，每段请求都等
+            // 约1秒首字节，互相排队播放就出不来。有封面小图用小图，
+            // 没有就显示文件名，隧道全留给播放。
+            if let thumb = res.thumbUrl, !thumb.isEmpty {
+                page.thumbView?.wbLoad(urlString: thumb) { [weak self] ok in
                 guard let self = self, i < self.pages.count else { return }
                 // 正在播就不动转圈，播放状态自己管
                 if self.activeVideoIndex != i {
@@ -363,6 +365,14 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
                     self.pages[i].fallbackLabel?.text = text
                     self.pages[i].fallbackLabel?.isHidden = false
                 }
+                }
+            } else {
+                page.spinner?.stopAnimating()
+                var text = res.name.isEmpty ? "视频" : res.name
+                let sizeText = WBFormat.size(res.size)
+                if !sizeText.isEmpty { text += "\n" + sizeText }
+                page.fallbackLabel?.text = text
+                page.fallbackLabel?.isHidden = false
             }
         } else {
             page.spinner?.startAnimating()
@@ -436,13 +446,11 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
-        if ImageLoader.isServeo(url) {
-            item.preferredForwardBufferDuration = 60
-            player.automaticallyWaitsToMinimizeStalling = true
-        } else {
-            item.preferredForwardBufferDuration = 2
-            player.automaticallyWaitsToMinimizeStalling = false
-        }
+        // 不等攒够缓冲才播：隧道每段请求首字节等约1秒，设大缓冲+
+        // 等攒够会让播放器一直估算随时会卡、一直不开始播（上一版
+        // 60秒就是这么改坏的）。缓冲交回系统定，有画面先播边播边拉。
+        item.preferredForwardBufferDuration = 0
+        player.automaticallyWaitsToMinimizeStalling = false
 
         let playerVC = AVPlayerViewController()
         playerVC.player = player
@@ -560,7 +568,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         if savedPos <= 5 {
             player.play()
         }
-        // 加载超时兜底：25 秒还没 ready 就明说并给路，别一直转圈装死
+        // 加载超时兜底：15 秒还没 ready 就明说并给路，别一直转圈装死
         playbackGeneration += 1
         let generation = playbackGeneration
         playbackLoadTimeout?.cancel()
@@ -581,14 +589,14 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
                 self.autoRefreshAsked.insert(res.id)
                 DownloadManager.shared.refreshOnly(resource: res)
                 self.showPlaybackError(index: index,
-                    message: "加载 25 秒还没出来，隧道可能断了\n已喊员工换新链，换好自动播")
+                    message: "加载 15 秒还没出来，隧道可能断了\n已喊员工换新链，换好自动播")
             } else {
                 self.showPlaybackError(index: index,
-                    message: "加载 25 秒还没出来，链接可能失效或太慢")
+                    message: "加载 15 秒还没出来，链接可能失效或太慢")
             }
         }
         playbackLoadTimeout = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 25, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: timeout)
     }
 
     private func stopPlayback() {
