@@ -1,5 +1,6 @@
 import UIKit
 import AVFoundation
+import CoreImage
 
 /// 资源库：电影网站式海报墙，一页 15 个（3 列 × 5 行），上一页/下一页，
 /// 搜索标题，筛选日期/片商/分类，封面上显示片子时长，铅笔编辑
@@ -973,6 +974,7 @@ final class LibraryFramePickerViewController: UIViewController {
     private var durationSec: Double
     private var player: AVPlayer?
     private var playerLayer: AVPlayerLayer?
+    private var videoOutput: AVPlayerItemVideoOutput?
     private var timeObserver: Any?
     private let videoBox = UIView()
     private let slider = UISlider()
@@ -1095,7 +1097,15 @@ final class LibraryFramePickerViewController: UIViewController {
         let options: [String: Any]? = headers.isEmpty ? nil
             : ["AVURLAssetHTTPHeaderFieldsKey": headers]
         let asset = AVURLAsset(url: url, options: options)
-        let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+        let item = AVPlayerItem(asset: asset)
+        // 挂画面输出口：点「用这一帧」直接截正在播放/停住的画面，
+        // 不再重新去隧道拉一遍影片找帧（隧道慢，重新拉容易超时失败）。
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+        ])
+        item.add(output)
+        videoOutput = output
+        let player = AVPlayer(playerItem: item)
         self.player = player
         let layer = AVPlayerLayer(player: player)
         layer.videoGravity = .resizeAspect
@@ -1186,12 +1196,46 @@ final class LibraryFramePickerViewController: UIViewController {
         dismiss(animated: true, completion: nil)
     }
 
+    /// 直接截播放器当前画面（正在播放或拖动停住的那一帧），不重新拉流。
+    private func captureCurrentFrame() -> UIImage? {
+        guard let player = player, let output = videoOutput else { return nil }
+        let now = player.currentTime()
+        guard now.isValid, now.isNumeric,
+              let buffer = output.copyPixelBuffer(forItemTime: now, itemTimeForDisplay: nil)
+        else { return nil }
+        var image = CIImage(cvPixelBuffer: buffer)
+        // 原始帧不带方向，按影片轨道的 preferredTransform 转正（竖屏影片等）
+        if let track = player.currentItem?.asset.tracks(withMediaType: .video).first {
+            image = image.transformed(by: track.preferredTransform)
+            image = image.transformed(by: CGAffineTransform(
+                translationX: -image.extent.origin.x, y: -image.extent.origin.y))
+        }
+        // 封面不用太大，长边压到 720 以内，和以前截帧一致
+        let maxDim = max(image.extent.width, image.extent.height)
+        if maxDim > 720 {
+            let scale = 720 / maxDim
+            image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        }
+        let context = CIContext(options: nil)
+        guard let cg = context.createCGImage(image, from: image.extent) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
     @objc private func useFrameTapped() {
         if capturing { return }
         guard let url = URL(string: videoURLString) else { return }
         capturing = true
         player?.pause()
+        playButton.setTitle("播放", for: .normal)
+        // 先截眼前正在播放/停住的画面，秒截，不重新去隧道拉影片
+        if let image = captureCurrentFrame() {
+            capturing = false
+            dismiss(animated: true) { self.onPick?(image) }
+            return
+        }
+        // 当前帧实在拿不到才兜底：用已加载的 asset 重新找帧，容差放宽
         let sec = Double(slider.value)
+        let loadedAsset = player?.currentItem?.asset
         wbToast("正在截这一帧…")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var headers: [String: String] = [:]
@@ -1205,12 +1249,12 @@ final class LibraryFramePickerViewController: UIViewController {
             }
             let options: [String: Any]? = headers.isEmpty ? nil
                 : ["AVURLAssetHTTPHeaderFieldsKey": headers]
-            let asset = AVURLAsset(url: url, options: options)
+            let asset = loadedAsset ?? AVURLAsset(url: url, options: options)
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true
             gen.maximumSize = CGSize(width: 720, height: 720)
-            gen.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
-            gen.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
+            gen.requestedTimeToleranceBefore = CMTime(seconds: 5, preferredTimescale: 600)
+            gen.requestedTimeToleranceAfter = CMTime(seconds: 5, preferredTimescale: 600)
             var image: UIImage? = nil
             if let cg = try? gen.copyCGImage(
                 at: CMTime(seconds: sec, preferredTimescale: 600), actualTime: nil) {
@@ -1223,7 +1267,7 @@ final class LibraryFramePickerViewController: UIViewController {
                     self.dismiss(animated: true) { self.onPick?(image) }
                 } else {
                     self.wbAlert("这一帧没截到",
-                                 "隧道拉流慢，换个时间点再试，或者先播放几秒再截")
+                                 "先播放几秒、等画面出来再点「用这一帧」，或者换个时间点再试")
                 }
             }
         }
