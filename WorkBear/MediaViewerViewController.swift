@@ -25,6 +25,9 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     private var currentIndex: Int
 
     private let scrollView = UIScrollView()
+    private let closeButton = UIButton(type: .system)
+    private var loadedPages = Set<Int>()
+    private var audioSessionReady = false
     private let pageLabel = UILabel()
     private let nameLabel = UILabel()
     private let downloadButton = UIButton(type: .custom)
@@ -79,7 +82,6 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         view.addSubview(scrollView)
         scrollView.wbPin(to: view)
 
-        let closeButton = UIButton(type: .system)
         closeButton.setImage(UIImage(systemName: "xmark"), for: .normal)
         closeButton.tintColor = .white
         closeButton.backgroundColor = UIColor.black.withAlphaComponent(0.5)
@@ -123,11 +125,11 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
             pageLabel.heightAnchor.constraint(equalToConstant: 24),
 
             nameLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            nameLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -22),
+            nameLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -176),
             nameLabel.trailingAnchor.constraint(equalTo: downloadButton.leadingAnchor, constant: -12),
 
             downloadButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            downloadButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
+            downloadButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -118),
             downloadButton.widthAnchor.constraint(equalToConstant: 48),
             downloadButton.heightAnchor.constraint(equalToConstant: 48)
         ])
@@ -149,11 +151,11 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         view.addSubview(rateButton)
         NSLayoutConstraint.activate([
             saveButton.trailingAnchor.constraint(equalTo: downloadButton.leadingAnchor, constant: -12),
-            saveButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
+            saveButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -118),
             saveButton.widthAnchor.constraint(equalToConstant: 48),
             saveButton.heightAnchor.constraint(equalToConstant: 48),
             rateButton.trailingAnchor.constraint(equalTo: saveButton.leadingAnchor, constant: -12),
-            rateButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
+            rateButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -118),
             rateButton.widthAnchor.constraint(equalToConstant: 56),
             rateButton.heightAnchor.constraint(equalToConstant: 48)
         ])
@@ -324,12 +326,22 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
 
             scrollView.addSubview(container)
             pages.append(page)
+        }
+        // 只加载当前页和左右邻页：以前群里几十条媒体一打开就全页抽封面，
+        // 慢隧道被抽帧抢光、主线程回调排队，播放和按钮都像死了
+        loadNearbyPages()
+    }
+
+    private func loadNearbyPages() {
+        for i in (currentIndex - 1)...(currentIndex + 1) {
             loadPage(i)
         }
     }
 
-    private func loadPage(_ i: Int) {
+    private func loadPage(_ i: Int, force: Bool = false) {
         guard i >= 0, i < pages.count, i < resources.count else { return }
+        if !force && loadedPages.contains(i) { return }
+        loadedPages.insert(i)
         let page = pages[i]
         let res = resources[i]
         page.errorButton?.isHidden = true
@@ -394,10 +406,13 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
             showPlaybackError(index: index, message: "视频链接是空的或格式不对")
             return
         }
-        // 静音开关拨着也要有声音
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .moviePlayback, options: [])
-        try? session.setActive(true)
+        // 静音开关拨着也要有声音；只设一次，每次重试同步 setActive 会卡主线程
+        if !audioSessionReady {
+            audioSessionReady = true
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .moviePlayback, options: [])
+            try? session.setActive(true)
+        }
 
         var headers: [String: String] = [:]
         if useHeaders && ImageLoader.isServeo(url) {
@@ -420,10 +435,14 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         ImageLoader.shared.cancelAllVideoThumbnails()
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 2
         let player = AVPlayer(playerItem: item)
-        // 慢隧道别等攒够缓冲才播：有画面就先播，边播边拉
-        player.automaticallyWaitsToMinimizeStalling = false
+        if ImageLoader.isServeo(url) {
+            item.preferredForwardBufferDuration = 60
+            player.automaticallyWaitsToMinimizeStalling = true
+        } else {
+            item.preferredForwardBufferDuration = 2
+            player.automaticallyWaitsToMinimizeStalling = false
+        }
 
         let playerVC = AVPlayerViewController()
         playerVC.player = player
@@ -450,6 +469,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
             container.bringSubviewToFront(errorButton)
         }
         playerVC.didMove(toParent: self)
+        bringControlsToFront()
 
         activePlayer = player
         activePlayerVC = playerVC
@@ -679,6 +699,12 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
             currentIndex = min(max(idx, 0), max(resources.count - 1, 0))
             scrollView.contentOffset = CGPoint(x: w * CGFloat(currentIndex), y: 0)
         }
+        bringControlsToFront()
+    }
+
+    /// 自定义按钮永远在播放器和系统播放条上面，点下去不被抢
+    private func bringControlsToFront() {
+        view.bringSubviewToFront(closeButton)
         view.bringSubviewToFront(downloadButton)
         view.bringSubviewToFront(saveButton)
         view.bringSubviewToFront(rateButton)
@@ -718,6 +744,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         guard scrollView == self.scrollView, !isRotating else { return }
         syncCurrentIndex()
         updateLabels()
+        loadNearbyPages()
         startPlaybackIfVideo(index: currentIndex)
     }
 
@@ -725,6 +752,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         guard scrollView == self.scrollView, !isRotating else { return }
         syncCurrentIndex()
         updateLabels()
+        loadNearbyPages()
         startPlaybackIfVideo(index: currentIndex)
     }
 
@@ -752,7 +780,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
             resources[i].expired = res.expired
             if i == currentIndex {
                 updateLabels()
-                loadPage(i)
+                loadPage(i, force: true)
                 if resources[i].mediaKind == "video" {
                     playbackRetriedWithoutHeaders = false
                     startPlayback(index: i)
@@ -787,11 +815,11 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
                 }
             }
         } else if resources[i].mediaKind == "video" {
-            loadPage(i)
+            loadPage(i, force: true)
             playbackRetriedWithoutHeaders = false
             startPlayback(index: i)
         } else {
-            loadPage(i)
+            loadPage(i, force: true)
         }
     }
 
