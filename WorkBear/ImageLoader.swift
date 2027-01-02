@@ -9,6 +9,19 @@ final class ImageLoader {
     private let cache = NSCache<NSString, UIImage>()
     private let session: URLSession
 
+    // 视频抽帧防踩踏：同一条隧道链接，群聊卡/海报墙/编辑页/播放页
+    // 以前各抽各的、没去重没超时没取消，慢隧道被抽帧抢光，
+    // 播放和选帧一直加载不出来、界面像死了（老板 2027-01-02 小熊片）。
+    // 现在：同链接只抽一次大家等同一张；一次只抽一部（串行）；
+    // 12 秒抽不到就取消；失败 2 分钟内不重试；开始播放/选帧时
+    // 把抽帧全取消，隧道带宽全让给播放。
+    private let thumbQueue = DispatchQueue(label: "wb.thumb", qos: .utility)
+    private let thumbLock = NSLock()
+    private var thumbWaiters: [String: [(UIImage?) -> Void]] = [:]
+    private var thumbFailedAt: [String: Date] = [:]
+    private var activeThumbGen: AVAssetImageGenerator? = nil
+    private var thumbGeneration = 0
+
     private init() {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 30
@@ -80,8 +93,25 @@ final class ImageLoader {
         attempt(1)
     }
 
-    /// 视频封面抽帧（没 thumb_url 时才用）：抽 2 秒处，容差放宽到正负无穷，
-    /// 隧道直链抽帧经常因为容差太严抽不到、封面一片黑；2 秒抽不到再试别的时间点。
+    /// 开始播放/选帧前调用：把正在抽的封面帧全取消，
+    /// 隧道带宽全让给播放，不再互相抢到谁都加载不出来。
+    func cancelAllVideoThumbnails() {
+        thumbLock.lock()
+        thumbGeneration += 1
+        let gen = activeThumbGen
+        activeThumbGen = nil
+        let waiters = thumbWaiters.values.flatMap { $0 }
+        thumbWaiters.removeAll()
+        thumbLock.unlock()
+        gen?.cancelAllCGImageGeneration()
+        if !waiters.isEmpty {
+            DispatchQueue.main.async { waiters.forEach { $0(nil) } }
+        }
+    }
+
+    /// 视频封面抽帧（没 thumb_url 时才用）：抽 2 秒处，容差放宽到正负无穷。
+    /// 同链接去重、串行、12 秒超时取消、失败 2 分钟内不重试，
+    /// 免得海报墙/群聊卡反复刷新就反复去慢隧道抽帧踩踏。
     func loadVideoThumbnail(urlString: String, completion: @escaping (UIImage?) -> Void) {
         let key = "thumb:" + urlString
         if let cached = cache.object(forKey: key as NSString) {
@@ -92,7 +122,45 @@ final class ImageLoader {
             completion(nil)
             return
         }
-        DispatchQueue.global(qos: .userInitiated).async {
+        thumbLock.lock()
+        if thumbWaiters[key] != nil {
+            thumbWaiters[key]?.append(completion)
+            thumbLock.unlock()
+            return
+        }
+        if let failed = thumbFailedAt[key],
+           Date().timeIntervalSince(failed) < 120 {
+            thumbLock.unlock()
+            completion(nil)
+            return
+        }
+        thumbWaiters[key] = [completion]
+        let generation = thumbGeneration
+        thumbLock.unlock()
+
+        thumbQueue.async { [weak self] in
+            guard let self = self else { return }
+            func finish(_ image: UIImage?) {
+                self.thumbLock.lock()
+                let waiters = self.thumbWaiters.removeValue(forKey: key) ?? []
+                if self.activeThumbGen != nil { self.activeThumbGen = nil }
+                if let image = image {
+                    self.cache.setObject(image, forKey: key as NSString)
+                    self.thumbFailedAt.removeValue(forKey: key)
+                } else if generation == self.thumbGeneration {
+                    // 被播放取消的不记失败，播完回来还能再抽
+                    self.thumbFailedAt[key] = Date()
+                }
+                self.thumbLock.unlock()
+                if !waiters.isEmpty {
+                    DispatchQueue.main.async { waiters.forEach { $0(image) } }
+                }
+            }
+            self.thumbLock.lock()
+            let stale = generation != self.thumbGeneration
+            self.thumbLock.unlock()
+            if stale { finish(nil); return }
+
             var headers: [String: String] = [:]
             if ImageLoader.isServeo(url) {
                 headers["serveo-skip-browser-warning"] = "true"
@@ -110,19 +178,32 @@ final class ImageLoader {
             gen.maximumSize = CGSize(width: 640, height: 640)
             gen.requestedTimeToleranceBefore = .positiveInfinity
             gen.requestedTimeToleranceAfter = .positiveInfinity
+            self.thumbLock.lock()
+            if generation != self.thumbGeneration {
+                self.thumbLock.unlock()
+                finish(nil)
+                return
+            }
+            self.activeThumbGen = gen
+            self.thumbLock.unlock()
+            // 12 秒抽不到就取消，别占着串行队列和隧道不放
+            DispatchQueue.global().asyncAfter(deadline: .now() + 12) {
+                gen.cancelAllCGImageGeneration()
+            }
             var image: UIImage? = nil
-            for sec in [2.0, 1.0, 0.5, 5.0, 0.0] {
+            for sec in [2.0, 0.5] {
                 if let cg = try? gen.copyCGImage(
                     at: CMTime(seconds: sec, preferredTimescale: 600),
                     actualTime: nil) {
                     image = UIImage(cgImage: cg)
                     break
                 }
+                self.thumbLock.lock()
+                let cancelled = generation != self.thumbGeneration
+                self.thumbLock.unlock()
+                if cancelled { break }
             }
-            if let image = image {
-                self.cache.setObject(image, forKey: key as NSString)
-            }
-            DispatchQueue.main.async { completion(image) }
+            finish(image)
         }
     }
 

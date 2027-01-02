@@ -420,9 +420,11 @@ final class APIClient {
 
     func createResource(name: String, kind: String, url: String, size: Int64, mime: String,
                         employee: String? = nil,
+                        extra: [String: Any] = [:],
                         completion: @escaping (Result<WBResource, APIError>) -> Void) {
         var body: [String: Any] = ["name": name, "kind": kind, "url": url,
                                    "size": size, "mime": mime]
+        for (k, v) in extra { body[k] = v }
         if let employee = employee, !employee.isEmpty { body["employee"] = employee }
         raw(path: "/api/resources", method: "POST", body: body) { result in
             switch result {

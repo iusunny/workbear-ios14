@@ -182,8 +182,69 @@ enum WBVideoLinkResolver {
         return ["User-Agent": desktopUA, "Referer": "https://xhamster.com/"]
     }
 
+    struct PageInfo {
+        var direct: String? = nil
+        var title: String = ""
+        var cover: String = ""
+        var durationSec: Double? = nil
+    }
+    private static var infoCache: [String: PageInfo] = [:]
+
     static func resolve(pageURL: String, completion: @escaping (String?) -> Void) {
-        guard let url = URL(string: pageURL) else { completion(nil); return }
+        resolveInfo(pageURL: pageURL) { completion($0.direct) }
+    }
+
+    /// 实时嵌入拉取：库里只存原站页面地址（xhamster 等），每次点播
+    /// 手机现抓页面拿新直链+封面+片名+时长。直链带过期/IP绑定，
+    /// 绝不存进库；页面地址不变，片子一直在库里能播。
+    static func resolveInfo(pageURL: String,
+                            completion: @escaping (PageInfo) -> Void) {
+        fetchPage(pageURL) { info in
+            if info.direct != nil {
+                infoCache[pageURL] = info
+                completion(info); return
+            }
+            // 页面没抓到直链：xhamster 再试它家 embed 嵌入页
+            if let embed = embedURL(for: pageURL), embed != pageURL {
+                fetchPage(embed) { info2 in
+                    var merged = info2
+                    if merged.title.isEmpty { merged.title = info.title }
+                    if merged.cover.isEmpty { merged.cover = info.cover }
+                    if merged.durationSec == nil {
+                        merged.durationSec = info.durationSec
+                    }
+                    if merged.direct != nil { infoCache[pageURL] = merged }
+                    completion(merged)
+                }
+            } else {
+                completion(info)
+            }
+        }
+    }
+
+    static func cachedInfo(pageURL: String) -> PageInfo? {
+        infoCache[pageURL]
+    }
+
+    /// xhamster 页面地址 -> embed 嵌入地址（尾巴那串 id）
+    static func embedURL(for pageURL: String) -> String? {
+        guard let u = URL(string: pageURL),
+              let host = u.host?.lowercased(), host.contains("xhamster")
+        else { return nil }
+        let parts = u.path.split(separator: "/").map(String.init)
+        if parts.first == "embed" { return pageURL }
+        guard let last = parts.last else { return nil }
+        let id = last.split(separator: "-").last.map(String.init) ?? last
+        guard id.count >= 4,
+              id.allSatisfy({ $0.isLetter || $0.isNumber }) else { return nil }
+        return "https://xhamster.com/embed/\(id)"
+    }
+
+    private static func fetchPage(_ pageURL: String,
+                                  completion: @escaping (PageInfo) -> Void) {
+        guard let url = URL(string: pageURL) else {
+            completion(PageInfo()); return
+        }
         var req = URLRequest(url: url, timeoutInterval: 20)
         // 桌面版 UA 才能拿到带直链的完整页面，手机版只有年龄墙
         req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
@@ -191,12 +252,38 @@ enum WBVideoLinkResolver {
         req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         req.setValue("https://xhamster.com/", forHTTPHeaderField: "Referer")
         URLSession.shared.dataTask(with: req) { data, _, _ in
-            var found: String? = nil
+            var info = PageInfo()
             if let data = data, let html = String(data: data, encoding: .utf8) {
-                found = extract(from: html)
+                info.direct = extract(from: html)
+                info.title = metaContent(html, keys: ["og:title", "twitter:title"])
+                info.cover = metaContent(html, keys: ["og:image", "twitter:image"])
+                let dur = metaContent(html, keys: ["og:video:duration",
+                                                   "video:duration", "duration"])
+                info.durationSec = Double(dur)
             }
-            DispatchQueue.main.async { completion(found) }
+            DispatchQueue.main.async { completion(info) }
         }.resume()
+    }
+
+    static func metaContent(_ html: String, keys: [String]) -> String {
+        for key in keys {
+            for pattern in [
+                "<meta[^>]+(?:property|name)=[\"']\(key)[\"'][^>]+content=[\"']([^\"']+)[\"']",
+                "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:property|name)=[\"']\(key)[\"']",
+            ] {
+                if let re = try? NSRegularExpression(
+                    pattern: pattern, options: [.caseInsensitive]),
+                   let m = re.firstMatch(
+                    in: html, range: NSRange(location: 0, length: (html as NSString).length)),
+                   m.numberOfRanges > 1 {
+                    let v = (html as NSString).substring(with: m.range(at: 1))
+                        .replacingOccurrences(of: "&amp;", with: "&")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !v.isEmpty { return v }
+                }
+            }
+        }
+        return ""
     }
 
     static func extract(from html: String) -> String? {

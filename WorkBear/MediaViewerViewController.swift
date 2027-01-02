@@ -53,6 +53,11 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     private var resumeSeekInFlight = false
     private var resumeSeekGeneration = 0
     private var resumeSeekTimeout: DispatchWorkItem? = nil
+    // 播放加载超时：以前 status 一直 unknown 就转圈到天荒地老，
+    // 没错误没重试没换链（老板 2027-01-02 资源库小熊片一直加载）。
+    // 25 秒没 ready 就按失败处理：去头重试一次/喊员工换链/给重试按钮。
+    private var playbackLoadTimeout: DispatchWorkItem? = nil
+    private var playbackGeneration = 0
 
     init(resources: [WBResource], startIndex: Int) {
         self.resources = resources
@@ -410,11 +415,15 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         }
         let options: [String: Any]? = headers.isEmpty ? nil
             : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+        // 播放前把封面抽帧全取消：同一条慢隧道，抽帧和播放抢带宽
+        // 会谁都加载不出来（小熊片没封面，海报墙/群聊卡都在抽帧）
+        ImageLoader.shared.cancelAllVideoThumbnails()
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 5
+        item.preferredForwardBufferDuration = 2
         let player = AVPlayer(playerItem: item)
-        player.automaticallyWaitsToMinimizeStalling = true
+        // 慢隧道别等攒够缓冲才播：有画面就先播，边播边拉
+        player.automaticallyWaitsToMinimizeStalling = false
 
         let playerVC = AVPlayerViewController()
         playerVC.player = player
@@ -451,6 +460,8 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
                 guard let self = self, self.activeVideoIndex == index else { return }
                 switch item.status {
                 case .readyToPlay:
+                    self.playbackLoadTimeout?.cancel()
+                    self.playbackLoadTimeout = nil
                     self.pages[index].spinner?.stopAnimating()
                     // 能播了就把封面/文件名/播放键全藏掉，别盖画面
                     self.pages[index].thumbView?.isHidden = true
@@ -529,9 +540,41 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         if savedPos <= 5 {
             player.play()
         }
+        // 加载超时兜底：25 秒还没 ready 就明说并给路，别一直转圈装死
+        playbackGeneration += 1
+        let generation = playbackGeneration
+        playbackLoadTimeout?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self = self, generation == self.playbackGeneration,
+                  self.activeVideoIndex == index,
+                  self.activePlayer?.currentItem?.status != .readyToPlay else { return }
+            if !self.playbackRetriedWithoutHeaders,
+               let u = URL(string: self.resources[index].url),
+               ImageLoader.isServeo(u) {
+                self.playbackRetriedWithoutHeaders = true
+                self.startPlayback(index: index, useHeaders: false)
+                return
+            }
+            let res = self.resources[index]
+            if !res.id.isEmpty, !self.autoRefreshAsked.contains(res.id),
+               res.url.contains("serveousercontent") {
+                self.autoRefreshAsked.insert(res.id)
+                DownloadManager.shared.refreshOnly(resource: res)
+                self.showPlaybackError(index: index,
+                    message: "加载 25 秒还没出来，隧道可能断了\n已喊员工换新链，换好自动播")
+            } else {
+                self.showPlaybackError(index: index,
+                    message: "加载 25 秒还没出来，链接可能失效或太慢")
+            }
+        }
+        playbackLoadTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25, execute: timeout)
     }
 
     private func stopPlayback() {
+        playbackGeneration += 1
+        playbackLoadTimeout?.cancel()
+        playbackLoadTimeout = nil
         savePosition()
         // 作废还没回来的续播 seek，免得换页/关掉之后它又把播放器叫起来
         resumeSeekGeneration += 1
@@ -564,6 +607,9 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     /// 播放失败：界面上写清真实原因 + 点重试，别静默黑屏
     private func showPlaybackError(index: Int, message: String) {
         guard index < pages.count else { return }
+        playbackGeneration += 1
+        playbackLoadTimeout?.cancel()
+        playbackLoadTimeout = nil
         resumeSeekGeneration += 1
         resumeSeekTimeout?.cancel()
         resumeSeekTimeout = nil

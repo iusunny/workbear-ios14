@@ -38,6 +38,9 @@ final class LibraryViewController: UIViewController,
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "资源库"
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            title: "贴链接", style: .plain, target: self,
+            action: #selector(addLinkTapped))
         view.backgroundColor = UIColor(red: 0.97, green: 0.97, blue: 0.97, alpha: 1)
 
         searchBar.placeholder = "搜索标题"
@@ -306,7 +309,63 @@ final class LibraryViewController: UIViewController,
         play(item: items[indexPath.item])
     }
 
-    /// 点海报播放：走现有播放器，隧道直链、拖进度、下载、失效换链都在里面。
+    /// 贴 xhamster 等原站页面链接直接进库：只存页面地址，
+    /// 点播时实时现抓直链嵌入播放，不下载、不走员工隧道。
+    @objc private func addLinkTapped() {
+        let alert = UIAlertController(
+            title: "贴影片链接进资源库",
+            message: "贴 xhamster 等原站页面链接。库里只存页面地址，点海报时实时现抓直链在 App 里播，直链过期也不怕。",
+            preferredStyle: .alert)
+        alert.addTextField { tf in
+            tf.placeholder = "https://xhamster.com/videos/…"
+            tf.keyboardType = .URL
+            tf.autocapitalizationType = .none
+            tf.text = UIPasteboard.general.string?.contains("http") == true
+                ? UIPasteboard.general.string : nil
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "加进资源库", style: .default) { [weak self] _ in
+            let raw = (alert.textFields?.first?.text ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let self = self, let u = URL(string: raw),
+                  let host = u.host?.lowercased(),
+                  Message.isVideoPageLink(host: host, path: u.path) else {
+                self?.wbAlert("链接不对", "要贴 xhamster 这类影片页面链接，不是直链文件也不是普通网页")
+                return
+            }
+            self.wbToast("正在抓片名封面…")
+            WBVideoLinkResolver.resolveInfo(pageURL: raw) { [weak self] info in
+                guard let self = self else { return }
+                let slug = u.path.split(separator: "/").last.map(String.init) ?? "影片"
+                let title = info.title.isEmpty
+                    ? slug.replacingOccurrences(of: "-", with: " ") : info.title
+                var extra: [String: Any] = ["in_library": true, "title": title,
+                                            "studio": "xHamster"]
+                if !info.cover.isEmpty {
+                    extra["cover_url"] = info.cover
+                    extra["thumb_url"] = info.cover
+                }
+                if let d = info.durationSec, d > 0 { extra["duration_sec"] = d }
+                APIClient.shared.createResource(
+                    name: title, kind: "link", url: raw, size: 0,
+                    mime: "text/html", extra: extra) { result in
+                    DispatchQueue.main.async {
+                        switch result {
+                        case .success:
+                            self.wbToast("加进资源库了，点海报实时现抓播放")
+                            self.page = 1
+                            self.load()
+                        case .failure(let e):
+                            self.wbAlert("没加成", e.message)
+                        }
+                    }
+                }
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    /// 点海报播放：隧道片走现有播放器；xhamster 等原站片实时现抓直链嵌入播。
     private func play(item: WBResource) {
         if item.mediaKind == "link" && item.isVideoPageLink {
             wbToast("正在抓新直链…")
@@ -428,7 +487,8 @@ final class LibraryPosterCell: UICollectionViewCell {
 
     func configure(item: WBResource) {
         titleLabel.text = item.displayTitle
-        let parts = [item.studio, item.libDateText].filter { !$0.isEmpty }
+        var parts = [item.studio, item.libDateText].filter { !$0.isEmpty }
+        if item.isVideoPageLink { parts.append("原站现抓") }
         subLabel.text = parts.joined(separator: " · ")
         durationLabel.text = item.durationText
         durationLabel.isHidden = item.durationText.isEmpty
@@ -438,6 +498,17 @@ final class LibraryPosterCell: UICollectionViewCell {
             ImageLoader.shared.loadImage(urlString: url) { [weak self] image in
                 guard let self = self, self.posterURL == url else { return }
                 self.poster.image = image
+            }
+        } else if item.isVideoPageLink {
+            // 原站片没封面：从页面拿 og 封面，绝不拿网页抽帧（抽不到还卡）
+            let page = item.url
+            WBVideoLinkResolver.resolveInfo(pageURL: page) { [weak self] info in
+                guard let self = self, self.posterURL == nil,
+                      !info.cover.isEmpty else { return }
+                ImageLoader.shared.loadImage(urlString: info.cover) { [weak self] image in
+                    guard let self = self, self.posterURL == nil else { return }
+                    self.poster.image = image
+                }
             }
         } else if !item.url.isEmpty {
             // 没封面时从影片抽一帧当海报
@@ -472,6 +543,7 @@ final class LibraryEditViewController: UIViewController,
     private let categoryChips = UIScrollView()
     private var pickedCoverURL: String? = nil
     private var activeField: UITextField? = nil
+    private var uploadingCover = false
 
     private var allFields: [UITextField] {
         [titleField, studioField, categoryField, durationField, dateField]
@@ -515,11 +587,10 @@ final class LibraryEditViewController: UIViewController,
             ImageLoader.shared.loadImage(urlString: url) { [weak self] image in
                 self?.coverView.image = image
             }
-        } else if !item.url.isEmpty {
-            ImageLoader.shared.loadVideoThumbnail(urlString: item.url) { [weak self] image in
-                self?.coverView.image = image
-            }
         }
+        // 没封面时编辑页不再自己去隧道抽帧：海报墙已经在抽（去重后只抽一次），
+        // 编辑页再抽只会和选帧/播放抢同一条慢隧道，界面像死了。
+        // 这里留深色占位，老板从相册换或选一帧即可。
 
         // 封面两个入口：相册选图 / 从影片里选一帧
         let albumButton = makeCoverButton("从相册换封面", action: #selector(pickCover))
@@ -848,10 +919,12 @@ final class LibraryEditViewController: UIViewController,
 
     func imagePickerController(_ picker: UIImagePickerController,
                                didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
-        picker.dismiss(animated: true, completion: nil)
         let image = (info[.editedImage] as? UIImage) ?? (info[.originalImage] as? UIImage)
-        guard let image = image else { return }
-        uploadCover(image)
+        // 等相册页退完再处理，别在退场动画里压图卡界面
+        picker.dismiss(animated: true) { [weak self] in
+            guard let image = image else { return }
+            self?.uploadCover(image)
+        }
     }
 
     func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
@@ -864,8 +937,24 @@ final class LibraryEditViewController: UIViewController,
             wbAlert("选不了帧", "这部片子没有能打开的视频链接，先点刷新换链再来选帧")
             return
         }
+        if item.isVideoPageLink {
+            wbToast("正在现抓直链选帧…")
+            WBVideoLinkResolver.resolve(pageURL: item.url) { [weak self] direct in
+                guard let self = self else { return }
+                guard let direct = direct, !direct.isEmpty else {
+                    self.wbAlert("选不了帧", "原站直链没抓到，稍后再试，或从相册换封面")
+                    return
+                }
+                self.presentFramePicker(urlString: direct)
+            }
+            return
+        }
+        presentFramePicker(urlString: item.url)
+    }
+
+    private func presentFramePicker(urlString: String) {
         let vc = LibraryFramePickerViewController(
-            videoURLString: item.url, durationSec: item.durationSec ?? 0)
+            videoURLString: urlString, durationSec: item.durationSec ?? 0)
         vc.onPick = { [weak self] image in
             self?.uploadCover(image)
         }
@@ -876,25 +965,41 @@ final class LibraryEditViewController: UIViewController,
 
     private func uploadCover(_ image: UIImage) {
         coverView.image = image
-        // 封面图走服务器上传（图片不受 10MB 限制），拿到地址保存时一起存，
-        // 服务器记手动封面，以后换链新封面不覆盖老板自己换的。
-        let maxSide: CGFloat = 720
-        let scale = min(1, maxSide / max(image.size.width, image.size.height))
-        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-        let resized = UIGraphicsImageRenderer(size: size).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: size))
-        }
-        guard let data = resized.jpegData(compressionQuality: 0.85) else { return }
+        if uploadingCover { return }
+        uploadingCover = true
         wbToast("正在上传封面…")
-        APIClient.shared.upload(name: "cover-\(item.id)-\(Int(Date().timeIntervalSince1970)).jpg",
-                                mime: "image/jpeg", data: data) { [weak self] result in
-            DispatchQueue.main.async {
-                switch result {
-                case .success(let url):
-                    self?.pickedCoverURL = url
-                    self?.wbToast("封面传好了，点保存生效")
-                case .failure(let e):
-                    self?.wbAlert("封面没传上", e.message)
+        // 压图/转 JPEG/编码全放后台：以前在主线程做，相册大图
+        // 选完界面就卡住像死了（老板 2027-01-02）。
+        // 封面走服务器上传（图片不受 10MB 限制），拿到地址保存时一起存，
+        // 服务器记手动封面，以后换链新封面不覆盖老板自己换的。
+        let itemId = item.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let maxSide: CGFloat = 720
+            let scale = min(1, maxSide / max(image.size.width, image.size.height))
+            let size = CGSize(width: image.size.width * scale,
+                              height: image.size.height * scale)
+            let resized = UIGraphicsImageRenderer(size: size).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: size))
+            }
+            guard let data = resized.jpegData(compressionQuality: 0.85) else {
+                DispatchQueue.main.async {
+                    self?.uploadingCover = false
+                    self?.wbAlert("封面没传上", "这张图处理不了，换一张试试")
+                }
+                return
+            }
+            APIClient.shared.upload(
+                name: "cover-\(itemId)-\(Int(Date().timeIntervalSince1970)).jpg",
+                mime: "image/jpeg", data: data) { [weak self] result in
+                DispatchQueue.main.async {
+                    self?.uploadingCover = false
+                    switch result {
+                    case .success(let url):
+                        self?.pickedCoverURL = url
+                        self?.wbToast("封面传好了，点保存生效")
+                    case .failure(let e):
+                        self?.wbAlert("封面没传上", e.message)
+                    }
                 }
             }
         }
@@ -919,6 +1024,10 @@ final class LibraryEditViewController: UIViewController,
 
     @objc private func saveTapped() {
         view.endEditing(true)
+        if uploadingCover {
+            wbToast("封面还在上传，等传好再点保存")
+            return
+        }
         func clean(_ f: UITextField) -> String {
             (f.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -1171,6 +1280,9 @@ final class LibraryFramePickerViewController: UIViewController {
         if ImageLoader.isServeo(url) {
             headers["serveo-skip-browser-warning"] = "true"
         }
+        for (k, v) in WBVideoLinkResolver.playbackHeaders(for: url) {
+            headers[k] = v
+        }
         if let base = URL(string: APIClient.shared.baseURLString),
            url.host == base.host,
            let t = APIClient.shared.token, !t.isEmpty {
@@ -1178,9 +1290,11 @@ final class LibraryFramePickerViewController: UIViewController {
         }
         let options: [String: Any]? = headers.isEmpty ? nil
             : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+        // 选帧前取消封面抽帧，隧道带宽全给选帧播放
+        ImageLoader.shared.cancelAllVideoThumbnails()
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 5
+        item.preferredForwardBufferDuration = 2
         // 挂画面输出口：点「用这一帧」直接截正在播放/停住的画面，
         // 不再重新去隧道拉一遍影片找帧（隧道慢，重新拉容易超时失败）。
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [

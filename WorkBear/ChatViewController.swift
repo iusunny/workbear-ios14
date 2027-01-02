@@ -1094,7 +1094,8 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             self.textView.becomeFirstResponder()
         })
         }
-        if let res = msg.resource, res.mediaKind == "video", !res.isLegacy {
+        if let res = msg.resource,
+           res.mediaKind == "video" || res.isVideoPageLink {
             // 群里长按视频卡手动加进资源库（历史影片补收、员工漏打标记时用）
             sheet.addAction(UIAlertAction(
                 title: res.inLibrary ? "已在资源库" : "加进资源库",
@@ -1105,6 +1106,29 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                 // 绝不拿文件名当标题写死（老板 2027-01-02）。
                 let libTitle = res.hasRealTitle ? res.title
                     : msg.libraryTitleCandidate
+                // 历史文字消息拆出的 xhamster 卡没有服务器 id：
+                // 新登记一条 kind=link 进库，只存页面地址现抓播
+                if res.isLegacy {
+                    var extra: [String: Any] = ["in_library": true]
+                    if let t = libTitle, !t.isEmpty { extra["title"] = t }
+                    if res.isVideoPageLink { extra["studio"] = "xHamster" }
+                    if let th = res.thumbUrl, !th.isEmpty {
+                        extra["cover_url"] = th; extra["thumb_url"] = th
+                    }
+                    APIClient.shared.createResource(
+                        name: libTitle ?? res.name, kind: "link", url: res.url,
+                        size: 0, mime: "text/html", extra: extra) { result in
+                        DispatchQueue.main.async {
+                            switch result {
+                            case .success:
+                                self?.wbToast("加进资源库了，点海报实时现抓播放")
+                            case .failure(let e):
+                                self?.wbAlert("没加成", e.message)
+                            }
+                        }
+                    }
+                    return
+                }
                 APIClient.shared.updateLibrary(id: res.id, inLibrary: true,
                                                title: libTitle) { result in
                     DispatchQueue.main.async {
