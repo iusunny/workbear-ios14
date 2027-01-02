@@ -742,11 +742,17 @@ final class WBSharedBackground {
     private var loadedSignature = ""
     private var loadedAudioPath = ""
     private var loadGeneration = 0
+    private var itemStatusObservation: NSKeyValueObservation?
+    private var suspensionCount = 0
+    var isSuspended: Bool { suspensionCount > 0 }
     /// 当前有几个页面在看背景（当前页出现 +1，离开 -1），0 就全停
     private(set) var activeCount = 0
 
     private init() {
         videoPlayer.actionAtItemEnd = .none
+        // 网络/相册原文件都让系统等到不容易卡再播；关掉这个等待时
+        // 缓冲一空 rate 会掉到 0，画面停住、声音也停，看着像全卡死。
+        videoPlayer.automaticallyWaitsToMinimizeStalling = true
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(resumePlayback),
                        name: UIApplication.willEnterForegroundNotification, object: nil)
@@ -781,6 +787,20 @@ final class WBSharedBackground {
     func setActive(_ active: Bool) {
         activeCount = max(0, activeCount + (active ? 1 : -1))
         if active { reloadIfNeeded() }
+        refreshPlayback()
+        WBAerialPlayer.shared.refreshPlayback()
+    }
+
+    /// 打开全屏视频时暂停背景画面和单独音乐，避免两个视频解码器
+    /// 加一段音乐同时抢资源；关掉全屏视频再恢复背景。
+    func suspendForMediaViewer() {
+        suspensionCount += 1
+        refreshPlayback()
+        WBAerialPlayer.shared.refreshPlayback()
+    }
+
+    func resumeAfterMediaViewer() {
+        suspensionCount = max(0, suspensionCount - 1)
         refreshPlayback()
         WBAerialPlayer.shared.refreshPlayback()
     }
@@ -836,27 +856,60 @@ final class WBSharedBackground {
     private func setupVideoItem(asset: AVAsset) {
         stopVideoItem()
         let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 5
         videoPlayer.replaceCurrentItem(with: item)
-        if let track = asset.tracks(withMediaType: .video).first {
-            let size = track.naturalSize.applying(track.preferredTransform)
-            videoNaturalSize = CGSize(width: abs(size.width), height: abs(size.height))
-        } else {
-            videoNaturalSize = .zero
+        // tracks 是同步加载，相册原文件/大文件在主线程读会把界面卡住。
+        // 尺寸等异步加载完再填，画面先按铺满显示。
+        asset.loadValuesAsynchronously(forKeys: ["tracks"]) { [weak self] in
+            DispatchQueue.main.async {
+                guard let self = self,
+                      self.videoPlayer.currentItem === item else { return }
+                if let track = asset.tracks(withMediaType: .video).first {
+                    let size = track.naturalSize.applying(track.preferredTransform)
+                    self.videoNaturalSize = CGSize(
+                        width: abs(size.width), height: abs(size.height))
+                } else {
+                    self.videoNaturalSize = .zero
+                }
+                NotificationCenter.default.post(name: .wbAerialChanged, object: nil)
+            }
         }
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) {
             [weak self] _ in self?.seekToClipStart()
         }
-        timeObserver = videoPlayer.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
-            queue: .main) { [weak self] t in
-            let end = WBAppearance.bgClipEnd
-            if end > WBAppearance.bgClipStart, t.seconds >= end {
-                self?.seekToClipStart()
+        itemStatusObservation = item.observe(\.status, options: [.new]) {
+            [weak self] item, _ in
+            DispatchQueue.main.async {
+                guard let self = self,
+                      self.videoPlayer.currentItem === item else { return }
+                if item.status == .readyToPlay {
+                    if WBAppearance.bgClipStart > 0.5 {
+                        self.seekToClipStart()
+                    } else {
+                        self.refreshPlayback()
+                    }
+                } else if item.status == .failed {
+                    // 背景视频失败只停画面，不拖住音乐和聊天界面。
+                    self.videoPlayer.pause()
+                }
+            }
+        }
+        // 没设片段结束点就不用每 0.25 秒在主线程查一次。
+        if WBAppearance.bgClipEnd > WBAppearance.bgClipStart {
+            timeObserver = videoPlayer.addPeriodicTimeObserver(
+                forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
+                queue: .main) { [weak self] t in
+                let end = WBAppearance.bgClipEnd
+                if end > WBAppearance.bgClipStart, t.seconds >= end {
+                    self?.seekToClipStart()
+                }
             }
         }
         NotificationCenter.default.post(name: .wbAerialChanged, object: nil)
-        seekToClipStart()
+        // 不在 item 还没 ready 时 seek 到 0：这种 seek 可能一直挂着，
+        // 画面停在第一帧、单独音乐先响，过一会儿又黑。ready 后再处理。
+        refreshPlayback()
     }
 
     private func stopVideoItem() {
@@ -864,6 +917,9 @@ final class WBSharedBackground {
         timeObserver = nil
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
         endObserver = nil
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        seekingToClipStart = false
         videoPlayer.pause()
         videoPlayer.replaceCurrentItem(with: nil)
         videoNaturalSize = .zero
@@ -874,15 +930,28 @@ final class WBSharedBackground {
         // 精确跳帧（容差 0）在慢文件/相册原文件上很慢，周期观察者
         // 每 0.25 秒又叠一个 seek，叠多了界面卡死、画面变黑
         // （老板 2027-01-02）。容差放宽 + 同一时间只跳一次。
-        guard !seekingToClipStart else { return }
-        seekingToClipStart = true
+        guard !seekingToClipStart,
+              videoPlayer.currentItem?.status == .readyToPlay else { return }
         let start = max(0, WBAppearance.bgClipStart)
+        // 已经在开头附近就别 seek，免得无意义跳帧把画面冻住。
+        if start <= 0.5, videoPlayer.currentTime().seconds <= 1 {
+            refreshPlayback()
+            return
+        }
+        seekingToClipStart = true
         let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
         videoPlayer.seek(to: CMTime(seconds: start, preferredTimescale: 600),
                          toleranceBefore: tol, toleranceAfter: tol) {
             [weak self] _ in
             self?.seekingToClipStart = false
             self?.refreshPlayback()
+        }
+        // seek 回调迟迟不来也不能永久锁住循环；3 秒后解锁并恢复播放。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self = self, self.seekingToClipStart else { return }
+            self.seekingToClipStart = false
+            self.videoPlayer.currentItem?.cancelPendingSeeks()
+            self.refreshPlayback()
         }
     }
 
@@ -897,6 +966,7 @@ final class WBSharedBackground {
         // 页面切换不停播（搜索/设置/私聊来回切声音不断），
         // 只有 App 退到后台才停
         let shouldPlay = UIApplication.shared.applicationState != .background
+            && !isSuspended
         videoPlayer.isMuted = WBAppearance.bgMuted || WBAppearance.hasSeparateAudio
         if shouldPlay, !WBAppearance.bgMuted,
            WBAppearance.hasBackground || WBAppearance.hasSeparateAudio,

@@ -356,6 +356,7 @@ final class WBAerialPlayer {
     private var statusObservations: [ObjectIdentifier: NSKeyValueObservation] = [:]
     private var currentItemObservation: NSKeyValueObservation?
     private var stallWork: DispatchWorkItem?
+    private var watchdogItemID: ObjectIdentifier?
     private var failureCount = 0
     private(set) var layerCount = 0
 
@@ -382,7 +383,7 @@ final class WBAerialPlayer {
                 self.cleanupFinished()
                 self.syncCurrentIndex()
                 self.ensureQueue()
-                self.armStallWatchdog()
+                self.armStallWatchdog(force: true)
                 self.refreshPlayback()
                 WBAerial.notifyChanged()
             }
@@ -427,7 +428,7 @@ final class WBAerialPlayer {
         cleanupFinished()
         syncCurrentIndex()
         ensureQueue()
-        armStallWatchdog()
+        armStallWatchdog(force: true)
         refreshPlayback()
         WBAerial.notifyChanged()
     }
@@ -439,6 +440,7 @@ final class WBAerialPlayer {
     func refreshPlayback() {
         guard WBAppearance.bgKind == "aerial",
               UIApplication.shared.applicationState != .background,
+              !WBSharedBackground.shared.isSuspended,
               WBAerial.canPlayNow else {
             player.pause()
             return
@@ -475,7 +477,7 @@ final class WBAerialPlayer {
         failureCount = 0
         ensureQueue()
         syncCurrentIndex()
-        armStallWatchdog()
+        armStallWatchdog(force: true)
     }
 
     /// 清单后来拉到更多段时，把没排过的补进随机列表尾部
@@ -507,7 +509,10 @@ final class WBAerialPlayer {
             let item = order.removeFirst()
             guard let url = URL(string: item.url) else { continue }
             let playerItem = AVPlayerItem(url: url)
-            // 不给预排的段设 preferredForwardBufferDuration：
+            // 当前段多缓冲，预排段少缓冲，别和当前段抢带宽。
+            playerItem.preferredForwardBufferDuration =
+                player.currentItem == nil ? 15 : 2
+            // 不给预排的段设大 preferredForwardBufferDuration：
             // 设了队列里 6 段会一起抢带宽下载，当前段尾巴反而
             // 饿死、卡在最后一帧不发播完通知。不设时系统只
             // 预加载下一段，当前段优先，接力照样丝滑
@@ -636,9 +641,21 @@ final class WBAerialPlayer {
     /// 看门狗：12 秒查一次进度。当前段不出画面、或播着播着
     /// 进度不动了（网断/尾巴没缓冲下来），就跳下一段，
     /// 不停在黑屏装死。暂停状态（锁屏/没 WiFi）不跳。
-    private func armStallWatchdog() {
+    private func armStallWatchdog(force: Bool = false) {
+        guard let current = player.currentItem else {
+            stallWork?.cancel()
+            watchdogItemID = nil
+            return
+        }
+        // refreshPlayback 会被很多通知反复叫到。每次都重设定时器的话，
+        // 12 秒永远走不完，画面冻住也没人跳下一段。同一段只盯一次；
+        // 这一轮查完且进度正常时，force 续下一轮。
+        if !force, watchdogItemID == ObjectIdentifier(current),
+           stallWork != nil {
+            return
+        }
         stallWork?.cancel()
-        guard let current = player.currentItem else { return }
+        watchdogItemID = ObjectIdentifier(current)
         let startSeconds = current.currentTime().seconds
         let work = DispatchWorkItem { [weak self] in
             guard let self = self,
@@ -658,7 +675,7 @@ final class WBAerialPlayer {
                     self.handleFailure(current)
                 }
             } else {
-                self.armStallWatchdog()  // 在正常播，继续盯下一轮
+                self.armStallWatchdog(force: true)  // 在正常播，继续盯下一轮
             }
         }
         stallWork = work

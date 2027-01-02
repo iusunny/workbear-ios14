@@ -61,6 +61,10 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     // 15 秒没 ready 就按失败处理：去头重试一次/喊员工换链/给重试按钮。
     private var playbackLoadTimeout: DispatchWorkItem? = nil
     private var playbackGeneration = 0
+    private var backgroundSuspended = false
+    private var lastProgressSeconds: Double = -1
+    private var frozenChecks = 0
+    private var frozenRestartCount = 0
 
     init(resources: [WBResource], startIndex: Int) {
         self.resources = resources
@@ -173,6 +177,16 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
             name: .wbResourceUpdated, object: nil)
     }
 
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // 全屏看视频时暂停聊天背景画面和单独音乐，避免两个视频
+        // 解码器加音乐同时抢资源，出现画面不动、声音停、界面卡。
+        if !backgroundSuspended {
+            backgroundSuspended = true
+            WBSharedBackground.shared.suspendForMediaViewer()
+        }
+    }
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         // 视频卡点开直接播，不用再点一下
@@ -182,6 +196,10 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         stopPlayback()
+        if backgroundSuspended {
+            backgroundSuspended = false
+            WBSharedBackground.shared.resumeAfterMediaViewer()
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -408,6 +426,8 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         guard index >= 0, index < resources.count, index < pages.count else { return }
         let res = resources[index]
         stopPlayback()
+        lastProgressSeconds = -1
+        frozenChecks = 0
         pages[index].errorButton?.isHidden = true
         pages[index].playButton?.isHidden = true
         pages[index].spinner?.startAnimating()
@@ -446,11 +466,12 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
-        // 不等攒够缓冲才播：隧道每段请求首字节等约1秒，设大缓冲+
-        // 等攒够会让播放器一直估算随时会卡、一直不开始播（上一版
-        // 60秒就是这么改坏的）。缓冲交回系统定，有画面先播边播边拉。
-        item.preferredForwardBufferDuration = 0
-        player.automaticallyWaitsToMinimizeStalling = false
+        // 慢隧道更不能关掉自动等缓冲：关掉后缓冲一空 rate 直接掉到 0，
+        // 画面停在某一帧、声音停掉，系统也不会自己恢复（老板实测
+        // 打开视频画面不动、音乐有、不到10秒全卡）。让系统等到
+        // 不容易卡再播，缓冲目标 8 秒，不设 60 秒那种大缓冲。
+        item.preferredForwardBufferDuration = 8
+        player.automaticallyWaitsToMinimizeStalling = true
 
         let playerVC = AVPlayerViewController()
         playerVC.player = player
@@ -739,6 +760,9 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
         let clamped = min(max(idx, 0), resources.count - 1)
         if clamped != currentIndex {
             currentIndex = clamped
+            frozenRestartCount = 0
+            lastProgressSeconds = -1
+            frozenChecks = 0
             updateLabels()
         }
     }
@@ -832,6 +856,7 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     }
 
     @objc private func playTapped(_ sender: UIButton) {
+        frozenRestartCount = 0
         startPlayback(index: sender.tag)
     }
 
@@ -869,7 +894,70 @@ final class MediaViewerViewController: UIViewController, UIScrollViewDelegate {
     private func startPositionTimer(index: Int) {
         positionTimer?.invalidate()
         positionTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            self?.savePosition()
+            guard let self = self else { return }
+            self.savePosition()
+            self.checkFrozenPlayback(index: index)
+        }
+    }
+
+    /// 画面冻住兜底：已经 ready、用户没暂停，但进度连续约 9 秒不动，
+    /// 就从当前位置重建播放器。最多自动重建 2 次，仍不行就明说失败，
+    /// 不让它黑着卡死、按钮也点不动。
+    private func checkFrozenPlayback(index: Int) {
+        guard activeVideoIndex == index, let player = activePlayer,
+              let item = player.currentItem,
+              item.status == .readyToPlay,
+              !resumeSeekInFlight else { return }
+        let now = player.currentTime().seconds
+        let duration = item.duration.seconds
+        guard now.isFinite else { return }
+        if duration.isFinite, duration > 0, now >= duration - 2 {
+            frozenChecks = 0
+            lastProgressSeconds = now
+            return
+        }
+        // 用户自己按暂停时进度不动是正常的，绝不自动重建。
+        if player.timeControlStatus == .paused {
+            frozenChecks = 0
+            lastProgressSeconds = now
+            pages[index].spinner?.stopAnimating()
+            return
+        }
+        // 系统正在等缓冲时先给它时间，转圈提示；但等约 12 秒进度
+        // 还是一点不动，就走下面的重建兜底，不无限黑着等。
+        if player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+            pages[index].spinner?.startAnimating()
+            if lastProgressSeconds >= 0,
+               abs(now - lastProgressSeconds) < 0.25 {
+                frozenChecks += 1
+            } else {
+                frozenChecks = 0
+            }
+            lastProgressSeconds = now
+            guard frozenChecks >= 4 else { return }
+        } else {
+            pages[index].spinner?.stopAnimating()
+        }
+        if player.timeControlStatus != .waitingToPlayAtSpecifiedRate {
+            if lastProgressSeconds >= 0,
+               abs(now - lastProgressSeconds) < 0.25 {
+                frozenChecks += 1
+            } else {
+                frozenChecks = 0
+                frozenRestartCount = 0
+            }
+            lastProgressSeconds = now
+            guard frozenChecks >= 3 else { return }
+        }
+        frozenChecks = 0
+        if frozenRestartCount < 2 {
+            frozenRestartCount += 1
+            savePosition()
+            wbToast("画面卡住了，正在恢复播放")
+            startPlayback(index: index)
+        } else {
+            showPlaybackError(index: index,
+                              message: "画面一直不动，链接太慢或文件解码有问题")
         }
     }
     private func playActivePlayer(index: Int) {
