@@ -215,6 +215,18 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         }
     }
 
+    private var lastHorizontalSafeInset: CGFloat = -1
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        // 横竖屏切换/一打开就是横屏时，左右安全区变了，格子实际宽度
+        // 跟着变，行高要按新宽度重算，不然气泡压住下一条员工名字
+        let inset = view.safeAreaInsets.left + view.safeAreaInsets.right
+        guard inset != lastHorizontalSafeInset else { return }
+        lastHorizontalSafeInset = inset
+        if isViewLoaded { tableView.reloadData() }
+    }
+
     /// 右边悬浮「一键到底」按钮（不要到顶按钮，只留这一个）
     private func buildJumpButtons() {
         toBottomButton.setImage(UIImage(systemName: "chevron.down"), for: .normal)
@@ -897,7 +909,13 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
 
     func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
         let msg = messages[indexPath.row]
-        return MessageCell.height(message: msg, width: tableView.bounds.width,
+        // 横屏时刘海安全区会把格子的 contentView 左右各收窄一截，
+        // 格子排版用的是收窄后的宽度。行高若按表格全宽算，文字行数
+        // 会算少一行，气泡实际排出来比行高还高，压住下一条的员工名字。
+        // 行高必须和格子排版用同一个宽度：全宽减左右安全区。
+        let cellWidth = tableView.bounds.width
+            - tableView.safeAreaInsets.left - tableView.safeAreaInsets.right
+        return MessageCell.height(message: msg, width: max(200, cellWidth),
                                   quoteText: quoteText(for: msg))
     }
 
