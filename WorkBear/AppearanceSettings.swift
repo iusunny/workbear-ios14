@@ -345,7 +345,7 @@ final class WBAerialPlayer {
     static let shared = WBAerialPlayer()
     let player = AVQueuePlayer()
     /// 队列里保持几段（当前 + 预排的后面几段），播完自动接力不断货
-    private let queueDepth = 6
+    private let queueDepth = 2  // 预排太多段一起拉 1080 HEVC 抢带宽/内存，当前段饿死变黑
     /// 还没排进队列的随机顺序列表
     private var order: [WBAerial.Item] = []
     /// 这一轮随机已经排过/播过的段，清单更新时不把它们又补回来
@@ -633,24 +633,36 @@ final class WBAerialPlayer {
         next()
     }
 
-    /// 当前段 15 秒还不出画面（链接死了/网拉不动）就跳下一段，
-    /// 一次性检查，不是盯梢；暂停状态（锁屏/没 WiFi）不跳
+    /// 看门狗：12 秒查一次进度。当前段不出画面、或播着播着
+    /// 进度不动了（网断/尾巴没缓冲下来），就跳下一段，
+    /// 不停在黑屏装死。暂停状态（锁屏/没 WiFi）不跳。
     private func armStallWatchdog() {
         stallWork?.cancel()
-        guard let current = player.currentItem,
-              current.status != .readyToPlay else { return }
+        guard let current = player.currentItem else { return }
+        let startSeconds = current.currentTime().seconds
         let work = DispatchWorkItem { [weak self] in
             guard let self = self,
                   self.player.currentItem === current,
-                  current.status != .readyToPlay,
                   WBAerial.canPlayNow,
                   WBAppearance.bgKind == "aerial",
                   UIApplication.shared.applicationState != .background
             else { return }
-            self.handleFailure(current)
+            let now = current.currentTime().seconds
+            let duration = current.duration.seconds
+            if current.status != .readyToPlay
+                || (now.isFinite && startSeconds.isFinite
+                    && now - startSeconds < 1) {
+                if duration.isFinite, duration > 0, now >= duration - 2 {
+                    self.next()
+                } else {
+                    self.handleFailure(current)
+                }
+            } else {
+                self.armStallWatchdog()  // 在正常播，继续盯下一轮
+            }
         }
         stallWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: work)
     }
 }
 

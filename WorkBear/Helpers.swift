@@ -869,11 +869,20 @@ final class WBSharedBackground {
         videoNaturalSize = .zero
     }
 
+    private var seekingToClipStart = false
     private func seekToClipStart() {
+        // 精确跳帧（容差 0）在慢文件/相册原文件上很慢，周期观察者
+        // 每 0.25 秒又叠一个 seek，叠多了界面卡死、画面变黑
+        // （老板 2027-01-02）。容差放宽 + 同一时间只跳一次。
+        guard !seekingToClipStart else { return }
+        seekingToClipStart = true
         let start = max(0, WBAppearance.bgClipStart)
+        let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
         videoPlayer.seek(to: CMTime(seconds: start, preferredTimescale: 600),
-                         toleranceBefore: .zero, toleranceAfter: .zero) {
-            [weak self] _ in self?.refreshPlayback()
+                         toleranceBefore: tol, toleranceAfter: tol) {
+            [weak self] _ in
+            self?.seekingToClipStart = false
+            self?.refreshPlayback()
         }
     }
 
@@ -923,6 +932,10 @@ final class WBChatBackgroundView: UIView {
     private let aerialStatusLabel = UILabel()
     private var usingAerialPlayer = false
     private var isActivePage = false
+    /// 非当前页先记着要挂哪种画面，变成当前页再挂。
+    /// 同一个 AVPlayer 同时挂多层 AVPlayerLayer（群聊+搜索+预览）
+    /// iOS 不支持，会黑屏/卡界面，只让当前页挂一层。
+    private var pendingAerial: Bool?
     /// 外观设置页预览也用同一份全局背景，声音只出一份，不叠加
     init(frame: CGRect = .zero, forceMuted: Bool = false) {
         super.init(frame: frame)
@@ -950,12 +963,19 @@ final class WBChatBackgroundView: UIView {
     func setActive(_ active: Bool) {
         guard active != isActivePage else { return }
         isActivePage = active
-        if usingAerialPlayer {
-            if active {
+        if active {
+            if let aerial = pendingAerial, playerLayer == nil {
+                pendingAerial = nil
+                attachPlayerLayer(
+                    player: aerial ? WBAerialPlayer.shared.player
+                                   : WBSharedBackground.shared.videoPlayer,
+                    aerial: aerial)
+            } else if usingAerialPlayer {
                 WBAerialPlayer.shared.registerLayer()
-            } else {
-                WBAerialPlayer.shared.unregisterLayer()
             }
+        } else if playerLayer != nil {
+            pendingAerial = usingAerialPlayer
+            detachPlayerLayer()
         }
         WBSharedBackground.shared.setActive(active)
     }
@@ -999,6 +1019,7 @@ final class WBChatBackgroundView: UIView {
     }
 
     func reload() {
+        pendingAerial = nil
         detachPlayerLayer()
         WBSharedBackground.shared.reloadIfNeeded()
         dimView.backgroundColor = UIColor.black.withAlphaComponent(
@@ -1060,6 +1081,7 @@ final class WBChatBackgroundView: UIView {
 
     private func attachPlayerLayer(player: AVPlayer, aerial: Bool) {
         if aerial { WBAerial.startMonitorIfNeeded() }
+        guard isActivePage else { pendingAerial = aerial; return }
         let layer = AVPlayerLayer(player: player)
         switch WBAppearance.bgContentMode {
         case "fit": layer.videoGravity = .resizeAspect
@@ -1083,7 +1105,7 @@ final class WBChatBackgroundView: UIView {
     }
 
     private func detachPlayerLayer() {
-        if usingAerialPlayer, isActivePage {
+        if usingAerialPlayer {
             WBAerialPlayer.shared.unregisterLayer()
         }
         usingAerialPlayer = false
