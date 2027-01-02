@@ -600,13 +600,24 @@ final class EmployeeStore {
                     // 没真变就不广播：以前 15 秒一次无条件广播，
                     // 边栏/群聊/看板全跟着 reload，开边栏像死了。
                     // 活跃时间按分钟算，秒级抖动不算变化。
-                    let sig = pair.0.map { e in
-                        [e.name, e.online ? "1" : "0", e.busy ? "1" : "0",
-                         String(Int(e.lastActive / 60)),
-                         e.quotaWeekPct.map { String($0) } ?? "-",
-                         e.extraTokens ?? "-", e.videoUsedUp ? "1" : "0",
-                         e.avatarURL ?? ""].joined(separator: ",")
-                    }.joined(separator: "|") + "#" + (pair.1 ?? "")
+                    var parts: [String] = []
+                    for e in pair.0 {
+                        var fields: [String] = []
+                        fields.append(e.name)
+                        fields.append(e.online ? "1" : "0")
+                        fields.append(e.busy ? "1" : "0")
+                        fields.append(String(Int(e.lastActive / 60)))
+                        if let q = e.quotaWeekPct {
+                            fields.append(String(q))
+                        } else {
+                            fields.append("-")
+                        }
+                        fields.append(e.extraTokens ?? "-")
+                        fields.append(e.videoUsedUp ? "1" : "0")
+                        fields.append(e.avatarURL ?? "")
+                        parts.append(fields.joined(separator: ","))
+                    }
+                    let sig = parts.joined(separator: "|") + "#" + (pair.1 ?? "")
                     if sig != self.lastSignature {
                         self.lastSignature = sig
                         NotificationCenter.default.post(
