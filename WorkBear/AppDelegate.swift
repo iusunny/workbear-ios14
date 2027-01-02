@@ -115,22 +115,50 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 }
 
-/// 启动界面：站着挥手版形象全屏显示，右上角「跳过」，
-/// 不跳过停 2 秒自动进群聊/登录。
-/// （系统 LaunchScreen 也是同一张图全屏，接得上不闪）
-final class SplashViewController: UIViewController {
+/// 启动界面：三张图横向滚动（挥手 / 可爱抱小熊喝咖啡 / 搞笑抱文件跑），
+/// 每张停 1 秒自动滚下一张，第三张停满 1 秒自动进群聊/登录；
+/// 也能手左右滑，右上角「跳过」一直都在，点跳过立刻进。
+/// （系统 LaunchScreen 还是第一张挥手图全屏，接得上不闪）
+final class SplashViewController: UIViewController, UIScrollViewDelegate {
     private var routed = false
+    private let scrollView = UIScrollView()
+    private let pageControl = UIPageControl()
+    private let imageNames = ["Splash", "Splash2", "Splash3"]
+    private var page = 0
+    private var advanceWork: DispatchWorkItem?
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = UIColor.white
 
-        let imageView = UIImageView(image: UIImage(named: "Splash"))
-        imageView.contentMode = .scaleAspectFill
-        imageView.clipsToBounds = true
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(imageView)
-        imageView.wbPin(to: view)
+        scrollView.isPagingEnabled = true
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.bounces = false
+        scrollView.delegate = self
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scrollView)
+        scrollView.wbPin(to: view)
+
+        for name in imageNames {
+            let imageView = UIImageView(image: UIImage(named: name))
+            imageView.contentMode = .scaleAspectFill
+            imageView.clipsToBounds = true
+            scrollView.addSubview(imageView)
+        }
+
+        pageControl.numberOfPages = imageNames.count
+        pageControl.currentPage = 0
+        pageControl.currentPageIndicatorTintColor = WBColor.accent
+        pageControl.pageIndicatorTintColor = UIColor.black.withAlphaComponent(0.25)
+        pageControl.isUserInteractionEnabled = false
+        pageControl.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(pageControl)
+        NSLayoutConstraint.activate([
+            pageControl.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            pageControl.bottomAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -18)
+        ])
 
         let skipButton = UIButton(type: .system)
         skipButton.setTitle("跳过", for: .normal)
@@ -150,9 +178,51 @@ final class SplashViewController: UIViewController {
             skipButton.heightAnchor.constraint(equalToConstant: 32)
         ])
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            self?.route()
+        scheduleAdvance()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let size = scrollView.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        for (index, subview) in scrollView.subviews.enumerated() {
+            subview.frame = CGRect(x: CGFloat(index) * size.width, y: 0,
+                                   width: size.width, height: size.height)
         }
+        scrollView.contentSize = CGSize(width: size.width * CGFloat(imageNames.count),
+                                        height: size.height)
+        scrollView.setContentOffset(CGPoint(x: CGFloat(page) * size.width, y: 0),
+                                    animated: false)
+    }
+
+    /// 每张停 1 秒：没到最后一张就滚下一张，最后一张停满就进 App
+    private func scheduleAdvance() {
+        advanceWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.routed else { return }
+            if self.page < self.imageNames.count - 1 {
+                self.page += 1
+                self.pageControl.currentPage = self.page
+                let width = self.scrollView.bounds.width
+                self.scrollView.setContentOffset(
+                    CGPoint(x: CGFloat(self.page) * width, y: 0), animated: true)
+                self.scheduleAdvance()
+            } else {
+                self.route()
+            }
+        }
+        advanceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        let width = scrollView.bounds.width
+        guard width > 0 else { return }
+        page = max(0, min(imageNames.count - 1,
+                          Int(round(scrollView.contentOffset.x / width))))
+        pageControl.currentPage = page
+        // 手滑到哪张，就从这张重新计 1 秒
+        scheduleAdvance()
     }
 
     @objc private func skipTapped() {
@@ -162,6 +232,7 @@ final class SplashViewController: UIViewController {
     private func route() {
         guard !routed else { return }
         routed = true
+        advanceWork?.cancel()
         guard let appDelegate = UIApplication.shared.delegate as? AppDelegate else { return }
         // 开了手势且已登录：先画手势。
         // 有 token 且没开「启用登录密码」：直接进群聊。
